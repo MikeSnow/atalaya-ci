@@ -1,0 +1,157 @@
+# Workflow REUTILIZABLE: versión nueva de una app al fusionar una PR (plantilla en
+# templates/app/.github/workflows/atalaya-release.yml). Sube la versión (patch, o minor/major con esas
+# etiquetas en la PR), compila firmado, etiqueta y publica la Release en el repo público. Si falla, abre una issue.
+#
+# Se llama en cada push a la rama principal, pero solo publica si el commit viene de fusionar una PR. El tipo de
+# versión sale del título (feat → minor, fix/perf/data → patch, «!» → major, chore/docs/ci… → ninguna) o de
+# las etiquetas major/minor/patch/sin-version. Los push directos (versiones a mano, datos) no publican nada.
+#
+# La clave de firma vive en el environment «release» del repo de la app, que solo puede usar la rama
+# principal: una PR (ni siquiera la del agente) no puede leerla. Atalaya la deja en un fichero temporal
+# y da su ruta y contraseñas a los pasos de [[release.build]]:
+#   ATALAYA_KEYSTORE, ATALAYA_KEYSTORE_PASSWORD, ATALAYA_KEY_ALIAS, ATALAYA_KEY_PASSWORD
+name: atalaya-release
+
+on:
+  workflow_call:
+    inputs:
+      config:
+        type: string
+        default: atalaya.toml
+      bump:
+        description: patch, minor o major (lanzado a mano). Vacío = según las etiquetas de la PR.
+        type: string
+        default: ""
+      notes:
+        description: Notas de la Release si se lanza a mano (si no, el título de la PR). Son públicas.
+        type: string
+        default: ""
+      timeout-minutes:
+        type: number
+        default: 60
+      cache-path:
+        type: string
+        default: ""
+
+jobs:
+  decide:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.pr.outputs.release }}
+      bump: ${{ steps.pr.outputs.bump }}
+      notes: ${{ steps.pr.outputs.notes }}
+      labels: ${{ steps.pr.outputs.labels }}
+    steps:
+      - id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          BUMP: ${{ inputs.bump }}
+          NOTES: ${{ inputs.notes }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+          CONFIG: ${{ inputs.config }}
+        run: |
+          out() { echo "$1" >> "$GITHUB_OUTPUT"; }
+          if [ "$EVENT" = workflow_dispatch ]; then
+            out release=true; out "bump=${BUMP:-patch}"
+            { echo 'notes<<ATALAYA_EOF'; echo "$NOTES"; echo 'ATALAYA_EOF'; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$GITHUB_REF" != "refs/heads/$DEFAULT" ]; then out release=false; exit 0; fi
+          # [release] mode = "manual": fusionar no publica; los cambios se acumulan hasta pulsar «Publicar»
+          # (dashboard o /publicar), que lanza este workflow a mano sin notas.
+          toml=$(gh api "repos/$GITHUB_REPOSITORY/contents/$CONFIG?ref=$GITHUB_SHA" --jq .content | base64 -d || true)
+          if printf '%s\n' "$toml" | awk '/^\[/{s=($0=="[release]")} s && /^[[:space:]]*mode[[:space:]]*=[[:space:]]*"manual"/{f=1} END{exit !f}'; then
+            echo "Modo manual: los cambios quedan pendientes hasta «Publicar»."; out release=false; exit 0
+          fi
+          # justo tras fusionar, GitHub puede tardar en asociar la PR al commit: se reintenta y, si no,
+          # se lee el número del mensaje «Merge pull request #N from …»
+          pr=""
+          for i in 1 2 3 4 5 6; do
+            pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+                   --jq "[.[] | select(.merged_at != null and .base.ref == \"$DEFAULT\")][0]")
+            [ -n "$pr" ] && [ "$pr" != null ] && break
+            sleep 10
+          done
+          if [ -z "$pr" ] || [ "$pr" = null ]; then
+            n=$(git log -1 --format=%s "$GITHUB_SHA" 2>/dev/null | sed -n 's/^Merge pull request #\([0-9]*\) .*/\1/p')
+            [ -z "$n" ] && n=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq .commit.message \
+                                 | head -1 | sed -n 's/^Merge pull request #\([0-9]*\) .*/\1/p')
+            if [ -n "$n" ]; then
+              pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$n" \
+                     --jq "select(.merged_at != null and .base.ref == \"$DEFAULT\")")
+            fi
+          fi
+          if [ -z "$pr" ] || [ "$pr" = null ]; then
+            echo "Push sin PR fusionada: no se publica versión."; out release=false; exit 0
+          fi
+          labels=$(echo "$pr" | jq -r '[.labels[].name] | join(",")')
+          echo "PR #$(echo "$pr" | jq -r .number) · etiquetas: ${labels:-ninguna}"
+          # el tipo de versión lo decide «atalaya release --bump auto» (título + etiquetas; docs/flujo-git.md)
+          out release=true; out bump=auto; out "labels=$labels"
+          { echo 'notes<<ATALAYA_EOF'; echo "$pr" | jq -r .title; echo 'ATALAYA_EOF'; } >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: decide
+    if: needs.decide.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    environment: release
+    permissions:
+      contents: write   # commit de la versión y etiqueta
+      issues: write     # issue si falla
+    concurrency:
+      group: atalaya-release-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}   # lo último, no el commit de la PR
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Restaurar la caché de la app
+        if: inputs.cache-path != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ inputs.cache-path }}
+          key: atalaya-${{ github.run_id }}
+          restore-keys: atalaya-
+
+      - name: Identidad de git
+        run: |
+          git config user.name "atalaya[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Clave de firma
+        env:
+          KEYSTORE_B64: ${{ secrets.ATALAYA_SIGNING_KEYSTORE }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::warning::Sin ATALAYA_SIGNING_KEYSTORE en el environment «release»: la compilación tendrá que fallar."
+            exit 0
+          fi
+          dir="$RUNNER_TEMP/atalaya-firma"; mkdir -p "$dir"; chmod 700 "$dir"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$dir/keystore.jks"
+          echo "ATALAYA_KEYSTORE=$dir/keystore.jks" >> "$GITHUB_ENV"
+
+      - uses: MikeSnow/atalaya-ci/.github/actions/atalaya@main
+        with:
+          args: release --config ${{ inputs.config }} --bump ${{ needs.decide.outputs.bump }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ATALAYA_RELEASE_NOTES: ${{ needs.decide.outputs.notes }}
+          ATALAYA_PR_LABELS: ${{ needs.decide.outputs.labels }}
+          ATALAYA_TELEGRAM_TOKEN: ${{ secrets.ATALAYA_TELEGRAM_TOKEN }}
+          ATALAYA_TELEGRAM_CHAT: ${{ secrets.ATALAYA_TELEGRAM_CHAT }}
+          ATALAYA_PUBLISH_TOKEN: ${{ secrets.ATALAYA_PUBLISH_TOKEN }}
+          ATALAYA_KEYSTORE_PASSWORD: ${{ secrets.ATALAYA_SIGNING_STORE_PASSWORD }}
+          ATALAYA_KEY_ALIAS: ${{ secrets.ATALAYA_SIGNING_KEY_ALIAS }}
+          ATALAYA_KEY_PASSWORD: ${{ secrets.ATALAYA_SIGNING_KEY_PASSWORD }}
+
+      - name: Borrar la clave
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/atalaya-firma"

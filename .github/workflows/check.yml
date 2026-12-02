@@ -1,0 +1,84 @@
+# Workflow REUTILIZABLE: cada app lo llama desde su .github/workflows/atalaya.yml
+# (plantilla en templates/app/). Ejecuta su atalaya.toml: preparación, datos, pruebas y, si los datos
+# cambiaron y todo pasó, los publica. Abre/cierra issues y avisa por Telegram.
+# En una pull request es la CI de la PR: las mismas pruebas, sin issues, sin avisos y sin publicar nada.
+name: atalaya-check
+
+on:
+  workflow_call:
+    inputs:
+      config:
+        type: string
+        default: atalaya.toml
+      publish:
+        description: Publicar los datos si cambian y todo pasa
+        type: boolean
+        default: true
+      timeout-minutes:
+        type: number
+        default: 90
+      cache-path:
+        description: Rutas (una por línea) que se conservan entre ejecuciones, p. ej. descargas grandes
+        type: string
+        default: ""
+    secrets:
+      ATALAYA_TELEGRAM_TOKEN:
+        required: false
+      ATALAYA_TELEGRAM_CHAT:
+        required: false
+      ATALAYA_PUBLISH_TOKEN:
+        description: Token limitado al repo público de releases (solo si la app publica datos allí)
+        required: false
+
+jobs:
+  check:
+    # App en pausa (variable ATALAYA_PAUSA del repo, la pone el dashboard o /pausa): la pasada programada se
+    # salta. Las lanzadas a mano y la CI de las PR sí corren.
+    if: github.event_name != 'schedule' || vars.ATALAYA_PAUSA == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    # Los secretos (Telegram, token de publicación) viven en el environment «release», que solo admite la rama
+    # principal. Las PR usan «ci-pr», sin secretos: una rama (también la del agente) no puede leerlos.
+    environment: ${{ github.event_name == 'pull_request' && 'ci-pr' || 'release' }}
+    permissions:
+      contents: write   # commit de los datos actualizados
+      issues: write     # abrir / comentar / cerrar issues
+    concurrency:
+      group: atalaya-check-${{ github.repository }}-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restaurar la caché de la app
+        if: inputs.cache-path != ''
+        uses: actions/cache@v4
+        with:
+          path: ${{ inputs.cache-path }}
+          key: atalaya-${{ github.run_id }}
+          restore-keys: atalaya-
+
+      - name: Identidad de git para los commits de datos
+        run: |
+          git config user.name "atalaya[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - uses: MikeSnow/atalaya-ci/.github/actions/atalaya@main
+        with:
+          args: >-
+            check --config ${{ inputs.config }} --report ${{ runner.temp }}/atalaya-report.json
+            ${{ github.event_name != 'pull_request' && inputs.publish && '--publish' || '' }}
+            ${{ github.event_name == 'pull_request' && '--no-issues' || '' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ATALAYA_TELEGRAM_TOKEN: ${{ secrets.ATALAYA_TELEGRAM_TOKEN }}
+          ATALAYA_TELEGRAM_CHAT: ${{ secrets.ATALAYA_TELEGRAM_CHAT }}
+          ATALAYA_PUBLISH_TOKEN: ${{ secrets.ATALAYA_PUBLISH_TOKEN }}
+
+      - name: Guardar el informe (lo lee el dashboard)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: atalaya-report
+          path: ${{ runner.temp }}/atalaya-report.json
+          if-no-files-found: ignore
+          retention-days: 30

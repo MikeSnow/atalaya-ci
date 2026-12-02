@@ -1,0 +1,18 @@
+# Workflow REUTILIZABLE (plantilla: templates/app/.github/workflows/atalaya-pr.yml): comprueba que el título de
+# la PR sigue Conventional Commits y dice qué versión saldrá al fusionarla (docs/flujo-git.md). Rápido.
+name: atalaya-pr
+
+on:
+  workflow_call:
+
+jobs:
+  titulo:
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: MikeSnow/atalaya-ci/.github/actions/atalaya@main
+        with:
+          args: pr
+        env:
+          ATALAYA_PR_TITLE: ${{ github.event.pull_request.title }}
+          ATALAYA_PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}

@@ -1,0 +1,18 @@
+name: Atalaya
+description: Ejecuta la CLI de Atalaya (core/atalaya) con los argumentos dados.
+inputs:
+  args:
+    description: Argumentos, p. ej. «check --config atalaya.toml --publish»
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Atalaya
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}/../../../core
+        ATALAYA_ARGS: ${{ inputs.args }}
+      run: |
+        python3 -c 'import sys; assert sys.version_info >= (3, 11), "Atalaya necesita Python 3.11+"'
+        # ATALAYA_ARGS se separa en palabras a propósito (sin comillas)
+        python3 -m atalaya $ATALAYA_ARGS

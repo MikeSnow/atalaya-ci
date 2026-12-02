@@ -1,0 +1,290 @@
+"""Lee y valida el atalaya.toml de una aplicación."""
+from __future__ import annotations
+
+import re
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+PROVIDERS = ("github", "gitlab", "none")
+DEFAULT_TIMEOUT = 30 * 60
+
+
+class ConfigError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Step:
+    name: str
+    run: str
+    timeout: int = DEFAULT_TIMEOUT
+    retries: int = 0          # reintentos si falla (para pasos que dependen de la red)
+
+
+@dataclass(frozen=True)
+class Data:
+    """Datos que se actualizan solos: si cambian y todo pasa, se publican sin intervención."""
+
+    update: str
+    paths: tuple[str, ...]
+    verify: str | None = None
+    publish: str | None = None
+    commit: bool = True
+    commit_message: str = "data: actualización automática"
+    timeout: int = DEFAULT_TIMEOUT
+    # "changed": publicar solo cuando cambian. "always": ejecutar «publish» en cada pasada buena (el comando debe
+    # ser idempotente y escribir una línea «atalaya: publicado» cuando de verdad publique algo). Así, si una
+    # publicación falla tras el commit, la siguiente pasada la reintenta.
+    publish_when: str = "changed"
+
+
+@dataclass(frozen=True)
+class Agent:
+    enabled: bool = True
+    label: str = "agente"
+    max_runs_per_day: int = 3
+    forbidden_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class VersionFile:
+    """Dónde vive la versión. «pattern» es el texto literal con {version} y, si existe, {code} (número de build)."""
+
+    file: str
+    pattern: str
+
+
+@dataclass(frozen=True)
+class Release:
+    """Versión nueva al fusionar una PR: sube la versión, compila (firmado), etiqueta y publica la Release."""
+
+    versions: tuple[VersionFile, ...]
+    build: tuple[Step, ...] = ()
+    artifacts: tuple[str, ...] = ()
+    after: tuple[Step, ...] = ()      # tras publicar la Release (p. ej. la web)
+    title: str = "{name} {version}"
+    tag: str = "v{version}"
+    notes_footer: str = ""
+    commit_message: str = "chore(release): {version}"
+    # SHA-256 del certificado con el que DEBEN ir firmados los .apk (si no coincide, no se publica nada)
+    apk_cert_sha256: str = ""
+    # auto: cada PR fusionada publica versión · manual: se acumulan y se publican juntas con «Publicar»
+    mode: str = "auto"
+
+
+@dataclass(frozen=True)
+class Config:
+    app_id: str
+    name: str
+    provider: str
+    code_repo: str
+    releases_repo: str | None
+    default_branch: str
+    setup: tuple[Step, ...]
+    checks: tuple[Step, ...]
+    data: Data | None
+    agent: Agent
+    telegram: bool
+    release: Release | None = None
+    raw: dict[str, Any] = field(repr=False, compare=False, default_factory=dict)
+
+
+# --- helpers ---------------------------------------------------------------------------------------
+
+def _table(doc: dict, key: str, where: str = "") -> dict:
+    value = doc.get(key, {})
+    if not isinstance(value, dict):
+        raise ConfigError(f"[{where}{key}] tiene que ser una tabla")
+    return value
+
+
+def _check_keys(table: dict, allowed: set[str], where: str) -> None:
+    unknown = sorted(set(table) - allowed)
+    if unknown:
+        raise ConfigError(f"[{where}] claves desconocidas: {', '.join(unknown)} (¿errata?)")
+
+
+def _str(table: dict, key: str, where: str, *, required: bool = True, default: str | None = None) -> str | None:
+    value = table.get(key, default)
+    if value is None:
+        if required:
+            raise ConfigError(f"[{where}] falta «{key}»")
+        return None
+    if not isinstance(value, str) or (required and not value.strip()):
+        raise ConfigError(f"[{where}] «{key}» tiene que ser un texto no vacío")
+    return value
+
+
+def _int(table: dict, key: str, where: str, default: int) -> int:
+    value = table.get(key, default)
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ConfigError(f"[{where}] «{key}» tiene que ser un entero positivo")
+    return value
+
+
+def _bool(table: dict, key: str, where: str, default: bool) -> bool:
+    value = table.get(key, default)
+    if not isinstance(value, bool):
+        raise ConfigError(f"[{where}] «{key}» tiene que ser true o false")
+    return value
+
+
+def _str_list(table: dict, key: str, where: str, *, required: bool = False) -> tuple[str, ...]:
+    value = table.get(key)
+    if value is None:
+        if required:
+            raise ConfigError(f"[{where}] falta «{key}»")
+        return ()
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+        raise ConfigError(f"[{where}] «{key}» tiene que ser una lista de textos")
+    if required and not value:
+        raise ConfigError(f"[{where}] «{key}» no puede estar vacía")
+    return tuple(value)
+
+
+def _versions(rel: dict) -> tuple[VersionFile, ...]:
+    value = rel.get("version", [])
+    if not isinstance(value, list) or not value:
+        raise ConfigError("[release] necesita al menos un [[release.version]] (fichero y patrón de la versión)")
+    out = []
+    for i, item in enumerate(value, 1):
+        where = f"release.version #{i}"
+        if not isinstance(item, dict):
+            raise ConfigError(f"[{where}] tiene que ser una tabla")
+        _check_keys(item, {"file", "pattern"}, where)
+        pattern = _str(item, "pattern", where)
+        if pattern.count("{version}") + pattern.count("{code}") != 1:
+            raise ConfigError(f"[{where}] «pattern» tiene que llevar exactamente uno de {{version}} o {{code}}")
+        out.append(VersionFile(_str(item, "file", where), pattern))
+    if not any("{version}" in v.pattern for v in out):
+        raise ConfigError("[release] ningún [[release.version]] lleva {version}")
+    return tuple(out)
+
+
+def _steps(doc: dict, key: str) -> tuple[Step, ...]:
+    value = doc.get(key, [])
+    if not isinstance(value, list):
+        raise ConfigError(f"[[{key}]] tiene que ser una lista de pasos")
+    steps: list[Step] = []
+    seen: set[str] = set()
+    for i, item in enumerate(value, 1):
+        where = f"{key} #{i}"
+        if not isinstance(item, dict):
+            raise ConfigError(f"[{where}] tiene que ser una tabla")
+        _check_keys(item, {"name", "run", "timeout", "retries"}, where)
+        name = _str(item, "name", where)
+        if name in seen:
+            raise ConfigError(f"[{where}] nombre repetido: «{name}»")
+        seen.add(name)
+        retries = item.get("retries", 0)
+        if not isinstance(retries, int) or isinstance(retries, bool) or not 0 <= retries <= 5:
+            raise ConfigError(f"[{where}] «retries» tiene que ser un entero entre 0 y 5")
+        steps.append(Step(name=name, run=_str(item, "run", where),
+                          timeout=_int(item, "timeout", where, DEFAULT_TIMEOUT), retries=retries))
+    return tuple(steps)
+
+
+# --- API -------------------------------------------------------------------------------------------
+
+def parse(doc: dict[str, Any]) -> Config:
+    _check_keys(doc, {"app", "repo", "setup", "checks", "data", "agent", "notify", "release", "pages"}, "raíz")
+
+    app = _table(doc, "app")
+    _check_keys(app, {"id", "name", "description"}, "app")
+    app_id = _str(app, "id", "app")
+    if not all(c.isalnum() or c in "-_" for c in app_id):
+        raise ConfigError("[app] «id» solo admite letras, números, «-» y «_»")
+
+    repo = _table(doc, "repo")
+    _check_keys(repo, {"provider", "code", "releases", "default_branch"}, "repo")
+    provider = _str(repo, "provider", "repo", default="github")
+    if provider not in PROVIDERS:
+        raise ConfigError(f"[repo] «provider» tiene que ser uno de: {', '.join(PROVIDERS)}")
+
+    data = None
+    if "data" in doc:
+        d = _table(doc, "data")
+        _check_keys(d, {"update", "verify", "publish", "paths", "commit", "commit_message", "timeout",
+                        "publish_when"}, "data")
+        publish_when = _str(d, "publish_when", "data", default="changed")
+        if publish_when not in ("changed", "always"):
+            raise ConfigError("[data] «publish_when» tiene que ser \"changed\" o \"always\"")
+        data = Data(
+            update=_str(d, "update", "data"),
+            paths=_str_list(d, "paths", "data", required=True),
+            verify=_str(d, "verify", "data", required=False),
+            publish=_str(d, "publish", "data", required=False),
+            commit=_bool(d, "commit", "data", True),
+            commit_message=_str(d, "commit_message", "data", default=Data.commit_message),
+            timeout=_int(d, "timeout", "data", DEFAULT_TIMEOUT),
+            publish_when=publish_when,
+        )
+
+    a = _table(doc, "agent")
+    _check_keys(a, {"enabled", "label", "max_runs_per_day", "forbidden_paths"}, "agent")
+    agent = Agent(
+        enabled=_bool(a, "enabled", "agent", True),
+        label=_str(a, "label", "agent", default="agente"),
+        max_runs_per_day=_int(a, "max_runs_per_day", "agent", 3),
+        forbidden_paths=_str_list(a, "forbidden_paths", "agent"),
+    )
+
+    n = _table(doc, "notify")
+    _check_keys(n, {"telegram"}, "notify")
+
+    release = None
+    if "release" in doc:
+        r = _table(doc, "release")
+        _check_keys(r, {"version", "build", "artifacts", "after", "title", "tag", "notes_footer",
+                        "commit_message", "apk_cert_sha256", "mode"}, "release")
+        mode = _str(r, "mode", "release", required=False, default="auto") or "auto"
+        if mode not in ("auto", "manual"):
+            raise ConfigError("[release] mode: «auto» (cada PR publica) o «manual» (se publica con el botón)")
+        cert = (_str(r, "apk_cert_sha256", "release", required=False, default="") or "").lower().replace(":", "")
+        if cert and not re.fullmatch(r"[0-9a-f]{64}", cert):
+            raise ConfigError("[release] apk_cert_sha256: 64 caracteres hexadecimales (SHA-256 del certificado)")
+        release = Release(
+            versions=_versions(r),
+            build=_steps(r, "build"),
+            artifacts=_str_list(r, "artifacts", "release"),
+            after=_steps(r, "after"),
+            title=_str(r, "title", "release", default=Release.title),
+            tag=_str(r, "tag", "release", default=Release.tag),
+            notes_footer=_str(r, "notes_footer", "release", required=False, default="") or "",
+            commit_message=_str(r, "commit_message", "release", default=Release.commit_message),
+            apk_cert_sha256=cert,
+            mode=mode,
+        )
+        if release.artifacts and not release.build:
+            raise ConfigError("[release] tiene «artifacts» pero ningún [[release.build]] que los genere")
+    _table(doc, "pages")
+
+    return Config(
+        app_id=app_id,
+        name=_str(app, "name", "app", default=app_id),
+        provider=provider,
+        code_repo=_str(repo, "code", "repo", required=provider != "none", default="") or "",
+        releases_repo=_str(repo, "releases", "repo", required=False),
+        default_branch=_str(repo, "default_branch", "repo", default="main"),
+        setup=_steps(doc, "setup"),
+        checks=_steps(doc, "checks"),
+        data=data,
+        agent=agent,
+        telegram=_bool(n, "telegram", "notify", True),
+        release=release,
+        raw=doc,
+    )
+
+
+def load(path: str | Path) -> Config:
+    path = Path(path)
+    try:
+        with path.open("rb") as fh:
+            doc = tomllib.load(fh)
+    except FileNotFoundError:
+        raise ConfigError(f"No existe {path}") from None
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{path}: TOML no válido: {e}") from None
+    return parse(doc)
