@@ -94,5 +94,6 @@ class GitHubReleases:
 def from_env(dry_run: bool = False) -> Publisher:
     if dry_run:
         return DryRun()
-    return GitHubReleases(os.environ.get("ATALAYA_PUBLISH_TOKEN", ""),
-                          os.environ.get("GITHUB_API_URL", "https://api.github.com"))
+    # Releases en otro repo (público): ATALAYA_PUBLISH_TOKEN. En el propio repo de la app basta el token de la CI.
+    token = os.environ.get("ATALAYA_PUBLISH_TOKEN", "") or os.environ.get("GITHUB_TOKEN", "")
+    return GitHubReleases(token, os.environ.get("GITHUB_API_URL", "https://api.github.com"))

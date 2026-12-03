@@ -4,15 +4,28 @@ inputs:
   args:
     description: Argumentos, p. ej. «check --config atalaya.toml --publish»
     required: true
+# las de «release-plan» (en una acción compuesta hay que reexportarlas para que las vea el job)
+outputs:
+  proceed: {description: "true si hay versión que publicar", value: "${{ steps.atalaya.outputs.proceed }}"}
+  previous: {description: versión anterior, value: "${{ steps.atalaya.outputs.previous }}"}
+  version: {description: versión nueva, value: "${{ steps.atalaya.outputs.version }}"}
+  code: {description: número de build, value: "${{ steps.atalaya.outputs.code }}"}
+  tag: {description: etiqueta, value: "${{ steps.atalaya.outputs.tag }}"}
+  resumed: {description: "true si continúa un release a medias", value: "${{ steps.atalaya.outputs.resumed }}"}
+  platforms: {description: sistemas donde compilar (JSON), value: "${{ steps.atalaya.outputs.platforms }}"}
+  notes: {description: notas, value: "${{ steps.atalaya.outputs.notes }}"}
 runs:
   using: composite
   steps:
     - name: Atalaya
+      id: atalaya
       shell: bash
       env:
         PYTHONPATH: ${{ github.action_path }}/../../../core
         ATALAYA_ARGS: ${{ inputs.args }}
       run: |
-        python3 -c 'import sys; assert sys.version_info >= (3, 11), "Atalaya necesita Python 3.11+"'
+        # en Windows el intérprete se llama «python»; en Linux, «python3»
+        PY=$(command -v python3 || command -v python)
+        "$PY" -c 'import sys; assert sys.version_info >= (3, 11), "Atalaya necesita Python 3.11+"'
         # ATALAYA_ARGS se separa en palabras a propósito (sin comillas)
-        python3 -m atalaya $ATALAYA_ARGS
+        "$PY" -m atalaya $ATALAYA_ARGS

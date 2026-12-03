@@ -19,7 +19,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import Config, Release, Step
+from .config import DEFAULT_RUNNER, Config, Release, Step
 from .releases import PublishError, Publisher
 from .runner import Report, StepResult, run_command, shell_join
 
@@ -156,7 +156,8 @@ def find_apksigner() -> str | None:
         root = os.environ.get(var)
         if not root:
             continue
-        tools = sorted(Path(root, "build-tools").glob("*/apksigner*"), key=lambda p: p.parent.name)
+        tools = sorted((t for t in Path(root, "build-tools").glob("*/apksigner*") if t.suffix in ("", ".bat")),
+                       key=lambda t: [int(n) if n.isdigit() else -1 for n in re.split(r"[.-]", t.parent.name)])
         if tools:
             return str(tools[-1])
     return None
@@ -170,122 +171,218 @@ def apk_cert_sha256(apk: Path) -> tuple[str, str]:
     out = subprocess.run([tool, "verify", "--print-certs", str(apk)], capture_output=True, text=True)
     if out.returncode != 0:
         return "", "la firma no es válida: " + (out.stderr or out.stdout).strip()[-300:]
-    m = re.search(r"Signer #1 certificate SHA-256 digest: ([0-9a-f]{64})", out.stdout)
-    return (m.group(1), "") if m else ("", "apksigner no muestra el certificado")
+    text = (out.stdout or "") + "\n" + (out.stderr or "")
+    # «Signer #1 certificate …» o, según la versión y el esquema de firma, «Signer (minSdkVersion=…) certificate …»
+    m = re.search(r"(?i)Signer[^\n]*?certificate SHA-256 digest: ([0-9a-f]{64})", text)
+    if m:
+        return m.group(1), ""
+    return "", f"{Path(tool).parent.name}/apksigner no muestra el certificado: " + text.strip()[-400:]
 
 
-def run_release(cfg: Config, cwd: str, kind: str, notes: str, publisher: Publisher, *, push: bool = True,
-                env: dict | None = None, echo: bool = True) -> ReleaseReport:
+@dataclass
+class Target:
+    """La versión que se va a publicar."""
+    current: str
+    version: str
+    code: int | None
+    tag: str
+    resumed: bool
+
+
+def plan_target(cfg: Config, cwd: str, kind: str) -> Target:
+    """Calcula la versión nueva (sin tocar nada). Si el último commit ya es una versión sin publicar, la continúa."""
     rel = cfg.release
     if rel is None:
         raise VersionError("este atalaya.toml no tiene [release]")
-    rep = ReleaseReport(app_id=cfg.app_id)
+    current, code = read_version(rel, cwd)
+    head = _git(cwd, "log", "-1", "--format=%B")
+    tag_now = rel.tag.format(version=current)
+    if f"{TRAILER} {tag_now}" in head and _tag_free_or_here(cwd, tag_now):
+        print(f"El último commit ya es la versión {current}: continúo ese release (sin subir otra versión).")
+        return Target(current, current, code, tag_now, True)
+    version = bump(current, kind)
+    # una etiqueta que ya existe es una versión publicada (p. ej. a mano mientras tanto): se salta
+    while not _tag_free_or_here(cwd, rel.tag.format(version=version)):
+        print(f"La versión {version} ya existe (etiqueta en otro commit): paso a la siguiente.")
+        version = bump(version, "patch")
+    new_code = code + 1 if code is not None else None
+    print(f"Versión {current} -> {version}" + (f" (build {code} -> {new_code})" if code is not None else ""))
+    return Target(current, version, new_code, rel.tag.format(version=version), False)
 
-    def fail(name: str, text: str) -> ReleaseReport:
-        rep.results.append(StepResult("release", name, "", False, None, 0.0, output_tail=text))
-        return rep
 
-    def do(step: Step, step_env: dict) -> bool:
-        for attempt in range(step.retries + 1):
-            result = run_command("release", step, cwd, step_env, echo)
+def step_env(step: Step, base: dict, target: Target | None = None) -> dict:
+    """Entorno de un paso: la versión y SOLO los secretos que el paso declara (de ATALAYA_SECRETS, el JSON con
+    los secretos del environment que pasa la CI). El JSON entero nunca llega a los comandos."""
+    import json
+    env = {k: v for k, v in base.items() if k != "ATALAYA_SECRETS"}
+    if target is not None:
+        env.update(ATALAYA_VERSION=target.version, ATALAYA_TAG=target.tag, ATALAYA_BUILD=str(target.code or ""))
+    if step.secrets:
+        try:
+            all_secrets = json.loads(base.get("ATALAYA_SECRETS") or "{}")
+        except ValueError:
+            all_secrets = {}
+        for name in step.secrets:
+            if all_secrets.get(name):
+                env[name] = all_secrets[name]
+    return env
+
+
+def _runner(rep: ReleaseReport, cwd: str, base: dict, target: Target | None, echo: bool):
+    def do(step: Step) -> bool:
+        for _ in range(step.retries + 1):
+            result = run_command("release", step, cwd, step_env(step, base, target), echo)
             if result.ok:
                 break
         rep.results.append(result)
         return result.ok
+    return do
 
-    # la misma preparación que las comprobaciones (SDK, entornos…)
-    for step in cfg.setup:
-        if not do(step, dict(env if env is not None else os.environ)):
+
+def _fail(rep: ReleaseReport, name: str, text: str) -> ReleaseReport:
+    rep.results.append(StepResult("release", name, "", False, None, 0.0, output_tail=text))
+    return rep
+
+
+def build_platform(cfg: Config, cwd: str, target: Target, platform: str | None, rep: ReleaseReport, *,
+                   base: dict | None = None, echo: bool = True) -> list[Path] | None:
+    """Compila y comprueba lo que toca en un sistema (None = todos, en este mismo proceso) y devuelve los ficheros
+    para la Release. None si algo falla (el fallo queda en rep)."""
+    rel = cfg.release
+    assert rel is not None
+    base = dict(base if base is not None else os.environ)
+    do = _runner(rep, cwd, base, target, echo)
+    mine = (lambda s: True) if platform is None else (lambda s: s.platform == platform)
+    for step in (s for s in cfg.setup if mine(s)):
+        if not do(step):
+            return None
+    builds = [s for s in rel.build if mine(s)]
+    for step in builds:
+        if not do(step):
+            return None
+    patterns = [a for s in builds for a in s.artifacts]
+    if platform is None or platform == DEFAULT_RUNNER:
+        patterns += list(rel.artifacts)
+    files: list[Path] = []
+    for pattern in patterns:
+        found = sorted(Path(p) for p in glob.glob(os.path.join(cwd, pattern)) if Path(p).is_file())
+        if not found:
+            _fail(rep, "ficheros", f"«{pattern}» no encuentra nada tras compilar")
+            return None
+        files += [f for f in found if f not in files]
+    apks = [f for f in files if f.suffix.lower() == ".apk"]
+    if rel.apk_cert_sha256 and apks:
+        for apk in apks:
+            got, err = apk_cert_sha256(apk)
+            if got != rel.apk_cert_sha256:
+                _fail(rep, "firma", f"{apk.name}: " + (err or f"firmado con otro certificado ({got}); se esperaba "
+                                                           f"{rel.apk_cert_sha256}. No se publica: no se "
+                                                           "instalaría encima de la versión anterior"))
+                return None
+            print(f"Firma correcta: {apk.name}")
+        # resultado en verde: así se cierra la issue de una firma que antes falló
+        rep.results.append(StepResult("release", "firma", "", True, 0, 0.0))
+    for step in (s for s in rel.verify if mine(s)):
+        if not do(step):
+            return None
+    return files
+
+
+def checksums(files: list[Path], out_dir: Path) -> Path:
+    """SHA256SUMS.txt (formato de sha256sum) con la huella de cada fichero de la Release."""
+    import hashlib
+    lines = []
+    for f in sorted(files, key=lambda p: p.name):
+        h = hashlib.sha256()
+        with f.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        lines.append(f"{h.hexdigest()}  {f.name}")
+    out = out_dir / "SHA256SUMS.txt"
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    return out
+
+
+def publish_target(cfg: Config, cwd: str, target: Target, notes: str, files: list[Path], publisher: Publisher,
+                   rep: ReleaseReport, touched: list[str], *, base: dict | None = None,
+                   echo: bool = True) -> ReleaseReport:
+    """Commit de la versión, etiqueta, Release (con SHA256SUMS.txt) y [[release.after]]."""
+    import tempfile
+    rel = cfg.release
+    assert rel is not None
+    base = dict(base if base is not None else os.environ)
+    do = _runner(rep, cwd, base, target, echo)
+    names = [f.name for f in files]
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup:
+        return _fail(rep, "ficheros", "dos sistemas dejan ficheros con el mismo nombre: " + ", ".join(dup))
+    branch = cfg.default_branch
+    if not target.resumed:
+        msg = rel.commit_message.format(version=target.version, name=cfg.name)
+        script = " && ".join([
+            shell_join(["git", "commit", "-q", "-m", msg, "-m", f"{TRAILER} {target.tag}", "--", *touched]),
+            # si alguien (p. ej. los datos automáticos) ha subido algo mientras, se pone encima y se reintenta
+            f"( {shell_join(['git', 'push', 'origin', f'HEAD:{branch}'])} || ( "
+            f"{shell_join(['git', 'fetch', '-q', 'origin', branch])} && {shell_join(['git', 'rebase', 'FETCH_HEAD'])}"
+            f" && {shell_join(['git', 'push', 'origin', f'HEAD:{branch}'])} ) )",
+        ])
+        if not do(Step("subir la versión", script, 600)):
             return rep
+    # GitHub rechaza a veces («remote rejected … (failed)») una etiqueta subida justo tras el commit: se reintenta
+    push = shell_join(["git", "push", "origin", target.tag])
+    tag_script = f"( {push} || ( sleep 10 && {push} ) || ( sleep 30 && {push} ) )"
+    if not _git(cwd, "tag", "--list", target.tag):
+        tag_script = shell_join(["git", "tag", "-a", target.tag, "-m", f"{cfg.name} {target.version}"]) + " && " + tag_script
+    if not do(Step("etiqueta", tag_script, 300)):
+        return rep
 
-    try:
-        current, code = read_version(rel, cwd)
-    except VersionError as e:
-        return fail("versión", str(e))
-    head = _git(cwd, "log", "-1", "--format=%B")
-    tag_now = rel.tag.format(version=current)
-    rep.resumed = f"{TRAILER} {tag_now}" in head and _tag_free_or_here(cwd, tag_now)
-    if rep.resumed:
-        version, new_code = current, code
-        print(f"El último commit ya es la versión {current}: continúo ese release (sin subir otra versión).")
+    if cfg.releases_repo:
+        body = format_notes(notes) or f"- {cfg.name} {target.version}"
+        if rel.notes_footer:
+            body += "\n\n" + rel.notes_footer.format(version=target.version, name=cfg.name)
+        title = rel.title.format(version=target.version, name=cfg.name)
+        upload = list(files)
+        if files:
+            upload.append(checksums(files, Path(tempfile.mkdtemp(prefix="atalaya-sums-"))))
+        try:
+            rep.url = publisher.publish(cfg.releases_repo, target.tag, title, body, upload)
+        except PublishError as e:
+            return _fail(rep, "publicar la release", str(e))
+        rep.results.append(StepResult("release", "publicar la release", f"Release {target.tag}", True, 0, 0.0))
+        print(f"Publicada: {rep.url}")
     else:
-        version = bump(current, kind)
-        # una etiqueta que ya existe es una versión publicada (p. ej. a mano mientras tanto): se salta
-        while not _tag_free_or_here(cwd, rel.tag.format(version=version)):
-            print(f"La versión {version} ya existe (etiqueta en otro commit): paso a la siguiente.")
-            version = bump(version, "patch")
-        new_code = code + 1 if code is not None else None
-        print(f"Versión {current} -> {version}" + (f" (build {code} -> {new_code})" if code is not None else ""))
-    rep.previous, rep.version = current, version
-    tag = rel.tag.format(version=version)
-    touched = [] if rep.resumed else write_version(rel, cwd, version, new_code)
+        rep.url = target.tag
 
-    step_env = dict(env if env is not None else os.environ)
-    step_env.update(ATALAYA_VERSION=version, ATALAYA_TAG=tag, ATALAYA_BUILD=str(new_code or ""))
+    for step in rel.after:
+        do(step)
+    return rep
+
+
+def run_release(cfg: Config, cwd: str, kind: str, notes: str, publisher: Publisher, *, push: bool = True,
+                env: dict | None = None, echo: bool = True) -> ReleaseReport:
+    """Las tres fases seguidas en este proceso (lo de siempre, y lo que usa una app que solo compila en Linux).
+    Con compilaciones en varios sistemas, la CI las reparte: release-plan → release-build (en cada sistema) →
+    release-publish."""
+    if cfg.release is None:
+        raise VersionError("este atalaya.toml no tiene [release]")
+    rep = ReleaseReport(app_id=cfg.app_id)
+    try:
+        target = plan_target(cfg, cwd, kind)
+    except VersionError as e:
+        return _fail(rep, "versión", str(e))
+    rep.previous, rep.version, rep.resumed = target.current, target.version, target.resumed
+    touched = [] if target.resumed else write_version(cfg.release, cwd, target.version, target.code)
 
     def restore() -> None:
         if touched:
             subprocess.run(["git", "checkout", "--", *touched], cwd=cwd, capture_output=True)
 
-    for step in rel.build:
-        if not do(step, step_env):
-            restore()
-            return rep
-    files: list[Path] = []
-    for pattern in rel.artifacts:
-        found = sorted(Path(p) for p in glob.glob(os.path.join(cwd, pattern)))
-        if not found:
-            restore()
-            return fail("ficheros", f"«{pattern}» no encuentra nada tras compilar")
-        files += found
-
-    if rel.apk_cert_sha256:
-        for apk in (f for f in files if f.suffix.lower() == ".apk"):
-            got, err = apk_cert_sha256(apk)
-            if got != rel.apk_cert_sha256:
-                restore()
-                return fail("firma", f"{apk.name}: " + (err or f"firmado con otro certificado ({got}); se esperaba "
-                                                              f"{rel.apk_cert_sha256}. No se publica: no se "
-                                                              "instalaría encima de la versión anterior"))
-            print(f"Firma correcta: {apk.name}")
-
+    files = build_platform(cfg, cwd, target, None, rep, base=env, echo=echo)
+    if files is None:
+        restore()
+        return rep
     if not push:
         restore()
-        print(f"(prueba) No se sube nada. Se publicaría {tag} con: {', '.join(f.name for f in files) or '-'}")
+        print(f"(prueba) No se sube nada. Se publicaría {target.tag} con: {', '.join(f.name for f in files) or '-'}")
         return rep
-
-    branch = cfg.default_branch
-    if not rep.resumed:
-        msg = rel.commit_message.format(version=version, name=cfg.name)
-        script = " && ".join([
-            shell_join(["git", "commit", "-q", "-m", msg, "-m", f"{TRAILER} {tag}", "--", *touched]),
-            # si alguien (p. ej. los datos automáticos) ha subido algo mientras, se pone encima y se reintenta
-            f"( {shell_join(['git', 'push', 'origin', f'HEAD:{branch}'])} || ( "
-            f"{shell_join(['git', 'pull', '--rebase', 'origin', branch])} && "
-            f"{shell_join(['git', 'push', 'origin', f'HEAD:{branch}'])} ) )",
-        ])
-        if not do(Step("subir la versión", script, 600), step_env):
-            return rep
-    tag_script = shell_join(["git", "push", "origin", tag])
-    if not _git(cwd, "tag", "--list", tag):
-        tag_script = shell_join(["git", "tag", "-a", tag, "-m", f"{cfg.name} {version}"]) + " && " + tag_script
-    if not do(Step("etiqueta", tag_script, 300), step_env):
-        return rep
-
-    if cfg.releases_repo:
-        body = format_notes(notes) or f"- {cfg.name} {version}"
-        if rel.notes_footer:
-            body += "\n\n" + rel.notes_footer.format(version=version, name=cfg.name)
-        title = rel.title.format(version=version, name=cfg.name)
-        try:
-            rep.url = publisher.publish(cfg.releases_repo, tag, title, body, files)
-        except PublishError as e:
-            return fail("publicar la release", str(e))
-        rep.results.append(StepResult("release", "publicar la release", f"Release {tag}", True, 0, 0.0))
-        print(f"Publicada: {rep.url}")
-    else:
-        rep.url = tag
-
-    for step in rel.after:
-        do(step, step_env)
-    return rep
+    return publish_target(cfg, cwd, target, notes, files, publisher, rep, touched, base=env, echo=echo)

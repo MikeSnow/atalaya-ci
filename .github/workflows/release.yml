@@ -1,15 +1,16 @@
-# Workflow REUTILIZABLE: versión nueva de una app al fusionar una PR (plantilla en
-# templates/app/.github/workflows/atalaya-release.yml). Sube la versión (patch, o minor/major con esas
-# etiquetas en la PR), compila firmado, etiqueta y publica la Release en el repo público. Si falla, abre una issue.
+# Workflow REUTILIZABLE: versión nueva de una app (plantilla en templates/app/.github/workflows/atalaya-release.yml).
+# El tipo de versión sale del título de la PR (feat → minor, fix/perf/data → patch, «!» → major, chore/docs/ci…
+# → ninguna) o de las etiquetas major/minor/patch/sin-version. Con [release] mode = "manual", fusionar no publica:
+# se publica al lanzarlo a mano sin notas («Publicar»), con todo lo fusionado desde la versión anterior.
 #
-# Se llama en cada push a la rama principal, pero solo publica si el commit viene de fusionar una PR. El tipo de
-# versión sale del título (feat → minor, fix/perf/data → patch, «!» → major, chore/docs/ci… → ninguna) o de
-# las etiquetas major/minor/patch/sin-version. Los push directos (versiones a mano, datos) no publican nada.
+# Tres fases: plan (Linux) → build (en cada sistema de [[release.build]] runs-on: Linux y/o Windows; macOS no)
+# → publish (Linux): commit de la versión, etiqueta, Release con todos los ficheros + SHA256SUMS.txt y
+# [[release.after]]. Si algo falla, abre una issue.
 #
-# La clave de firma vive en el environment «release» del repo de la app, que solo puede usar la rama
-# principal: una PR (ni siquiera la del agente) no puede leerla. Atalaya la deja en un fichero temporal
-# y da su ruta y contraseñas a los pasos de [[release.build]]:
-#   ATALAYA_KEYSTORE, ATALAYA_KEYSTORE_PASSWORD, ATALAYA_KEY_ALIAS, ATALAYA_KEY_PASSWORD
+# Los secretos viven en el environment «release» del repo de la app, que solo puede usar la rama principal: una PR
+# (ni siquiera la del agente) no puede leerlos. Android: la clave queda en un fichero temporal y los pasos reciben
+# ATALAYA_KEYSTORE, ATALAYA_KEYSTORE_PASSWORD, ATALAYA_KEY_ALIAS y ATALAYA_KEY_PASSWORD. Cualquier otra firma
+# (p. ej. un .pfx de Windows): el paso declara «secrets = ["NOMBRE"]» y recibe solo esos.
 name: atalaya-release
 
 on:
@@ -94,9 +95,115 @@ jobs:
           out release=true; out bump=auto; out "labels=$labels"
           { echo 'notes<<ATALAYA_EOF'; echo "$pr" | jq -r .title; echo 'ATALAYA_EOF'; } >> "$GITHUB_OUTPUT"
 
-  release:
+  # 1. Qué versión sale, con qué notas y en qué sistemas se compila (no toca nada)
+  plan:
     needs: decide
     if: needs.decide.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      proceed: ${{ steps.plan.outputs.proceed }}
+      previous: ${{ steps.plan.outputs.previous }}
+      version: ${{ steps.plan.outputs.version }}
+      code: ${{ steps.plan.outputs.code }}
+      tag: ${{ steps.plan.outputs.tag }}
+      resumed: ${{ steps.plan.outputs.resumed }}
+      platforms: ${{ steps.plan.outputs.platforms }}
+      notes: ${{ steps.plan.outputs.notes }}
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}   # lo último, no el commit de la PR
+          fetch-depth: 0
+          fetch-tags: true
+      - id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - id: plan
+        uses: MikeSnow/atalaya-ci/.github/actions/atalaya@main
+        with:
+          args: release-plan --config ${{ inputs.config }} --bump ${{ needs.decide.outputs.bump }}
+        env:
+          ATALAYA_RELEASE_NOTES: ${{ needs.decide.outputs.notes }}
+          ATALAYA_PR_LABELS: ${{ needs.decide.outputs.labels }}
+
+  # 2. Compila y comprueba en cada sistema que use la app ([[release.build]] runs-on: Linux y/o Windows)
+  build:
+    needs: plan
+    if: needs.plan.outputs.proceed == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        platform: ${{ fromJSON(needs.plan.outputs.platforms) }}
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    environment: release
+    permissions:
+      contents: read
+      issues: write     # issue si la compilación falla
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restaurar la caché de la app
+        if: inputs.cache-path != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ inputs.cache-path }}
+          key: atalaya-${{ matrix.platform }}-${{ github.run_id }}
+          restore-keys: atalaya-${{ matrix.platform }}-
+
+      - name: Clave de firma de Android
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ATALAYA_SIGNING_KEYSTORE }}
+        run: |
+          [ -z "$KEYSTORE_B64" ] && exit 0   # la app no firma APK (o no en este sistema)
+          dir="$RUNNER_TEMP/atalaya-firma"; mkdir -p "$dir"; chmod 700 "$dir"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$dir/keystore.jks"
+          echo "ATALAYA_KEYSTORE=$dir/keystore.jks" >> "$GITHUB_ENV"
+
+      - uses: MikeSnow/atalaya-ci/.github/actions/atalaya@main
+        with:
+          args: >-
+            release-build --config ${{ inputs.config }} --platform ${{ matrix.platform }}
+            --previous ${{ needs.plan.outputs.previous }} --version ${{ needs.plan.outputs.version }}
+            --tag ${{ needs.plan.outputs.tag }} --resumed ${{ needs.plan.outputs.resumed }}
+            --out ${{ runner.temp }}/atalaya-out ${{ needs.plan.outputs.code && format('--code {0}', needs.plan.outputs.code) || '' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ATALAYA_TELEGRAM_TOKEN: ${{ secrets.ATALAYA_TELEGRAM_TOKEN }}
+          ATALAYA_TELEGRAM_CHAT: ${{ secrets.ATALAYA_TELEGRAM_CHAT }}
+          ATALAYA_KEYSTORE_PASSWORD: ${{ secrets.ATALAYA_SIGNING_STORE_PASSWORD }}
+          ATALAYA_KEY_ALIAS: ${{ secrets.ATALAYA_SIGNING_KEY_ALIAS }}
+          ATALAYA_KEY_PASSWORD: ${{ secrets.ATALAYA_SIGNING_KEY_PASSWORD }}
+          # solo llegan a cada paso los secretos que declara en «secrets = [...]» (p. ej. un .pfx de Windows)
+          ATALAYA_SECRETS: ${{ toJSON(secrets) }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atalaya-${{ matrix.platform }}
+          path: ${{ runner.temp }}/atalaya-out
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Borrar la clave
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/atalaya-firma" "$RUNNER_TEMP/atalaya-out"
+
+  # 3. Commit de la versión, etiqueta, Release con los ficheros de todos los sistemas (+ SHA256SUMS.txt) y después
+  publish:
+    needs: [plan, build]
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.timeout-minutes }}
     environment: release
@@ -109,7 +216,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.repository.default_branch }}   # lo último, no el commit de la PR
+          ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
           fetch-tags: true
 
@@ -118,40 +225,35 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ inputs.cache-path }}
-          key: atalaya-${{ github.run_id }}
-          restore-keys: atalaya-
+          key: atalaya-ubuntu-latest-${{ github.run_id }}
+          restore-keys: |
+            atalaya-ubuntu-latest-
+            atalaya-
 
       - name: Identidad de git
         run: |
           git config user.name "atalaya[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # si main ha avanzado (p. ej. datos automáticos) desde el plan, se publica sobre lo compilado
+          git checkout -q ${{ needs.plan.outputs.sha }}
 
-      - name: Clave de firma
-        env:
-          KEYSTORE_B64: ${{ secrets.ATALAYA_SIGNING_KEYSTORE }}
-        run: |
-          if [ -z "$KEYSTORE_B64" ]; then
-            echo "::warning::Sin ATALAYA_SIGNING_KEYSTORE en el environment «release»: la compilación tendrá que fallar."
-            exit 0
-          fi
-          dir="$RUNNER_TEMP/atalaya-firma"; mkdir -p "$dir"; chmod 700 "$dir"
-          printf '%s' "$KEYSTORE_B64" | base64 -d > "$dir/keystore.jks"
-          echo "ATALAYA_KEYSTORE=$dir/keystore.jks" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: atalaya-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/atalaya-files
 
       - uses: MikeSnow/atalaya-ci/.github/actions/atalaya@main
         with:
-          args: release --config ${{ inputs.config }} --bump ${{ needs.decide.outputs.bump }}
+          args: >-
+            release-publish --config ${{ inputs.config }}
+            --previous ${{ needs.plan.outputs.previous }} --version ${{ needs.plan.outputs.version }}
+            --tag ${{ needs.plan.outputs.tag }} --resumed ${{ needs.plan.outputs.resumed }}
+            --files ${{ runner.temp }}/atalaya-files ${{ needs.plan.outputs.code && format('--code {0}', needs.plan.outputs.code) || '' }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          ATALAYA_RELEASE_NOTES: ${{ needs.decide.outputs.notes }}
-          ATALAYA_PR_LABELS: ${{ needs.decide.outputs.labels }}
+          ATALAYA_RELEASE_NOTES: ${{ needs.plan.outputs.notes }}
           ATALAYA_TELEGRAM_TOKEN: ${{ secrets.ATALAYA_TELEGRAM_TOKEN }}
           ATALAYA_TELEGRAM_CHAT: ${{ secrets.ATALAYA_TELEGRAM_CHAT }}
           ATALAYA_PUBLISH_TOKEN: ${{ secrets.ATALAYA_PUBLISH_TOKEN }}
-          ATALAYA_KEYSTORE_PASSWORD: ${{ secrets.ATALAYA_SIGNING_STORE_PASSWORD }}
-          ATALAYA_KEY_ALIAS: ${{ secrets.ATALAYA_SIGNING_KEY_ALIAS }}
-          ATALAYA_KEY_PASSWORD: ${{ secrets.ATALAYA_SIGNING_KEY_PASSWORD }}
-
-      - name: Borrar la clave
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/atalaya-firma"
+          ATALAYA_SECRETS: ${{ toJSON(secrets) }}

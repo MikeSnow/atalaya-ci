@@ -21,6 +21,22 @@ class Step:
     run: str
     timeout: int = DEFAULT_TIMEOUT
     retries: int = 0          # reintentos si falla (para pasos que dependen de la red)
+    # Solo en [[setup]] y [[release.*]]: dónde corre (ubuntu-latest por defecto, o windows-latest),
+    # qué ficheros deja para la Release y qué secretos del environment «release» recibe como variables.
+    runs_on: str = ""
+    artifacts: tuple[str, ...] = ()
+    secrets: tuple[str, ...] = ()
+    shell: str = ""            # "" = el del sistema (bash en Linux; en Windows, bash de Git) · "pwsh" · "cmd"
+
+    @property
+    def platform(self) -> str:
+        return self.runs_on or DEFAULT_RUNNER
+
+
+DEFAULT_RUNNER = "ubuntu-latest"
+# macOS no: en repos privados cada minuto cuenta como 10 (Windows, como 2)
+RUNNER_RE = re.compile(r"^(ubuntu|windows)-[a-z0-9.-]+$")
+SHELLS = ("", "bash", "pwsh", "cmd")
 
 
 @dataclass(frozen=True)
@@ -72,6 +88,13 @@ class Release:
     apk_cert_sha256: str = ""
     # auto: cada PR fusionada publica versión · manual: se acumulan y se publican juntas con «Publicar»
     mode: str = "auto"
+    verify: tuple[Step, ...] = ()     # comprobaciones de lo compilado antes de publicar (p. ej. la firma del .exe)
+
+    @property
+    def platforms(self) -> list[str]:
+        """Sistemas donde hay que compilar o comprobar algo (al menos Linux, donde se publica)."""
+        found = {s.platform for s in (*self.build, *self.verify)}
+        return sorted(found or {DEFAULT_RUNNER})
 
 
 @dataclass(frozen=True)
@@ -163,17 +186,23 @@ def _versions(rel: dict) -> tuple[VersionFile, ...]:
     return tuple(out)
 
 
-def _steps(doc: dict, key: str) -> tuple[Step, ...]:
+def _steps(doc: dict, key: str, *, platform_keys: bool = False, release_keys: bool = False) -> tuple[Step, ...]:
+    """platform_keys: admite «runs-on» y «shell» · release_keys: además «artifacts» y «secrets»."""
     value = doc.get(key, [])
     if not isinstance(value, list):
         raise ConfigError(f"[[{key}]] tiene que ser una lista de pasos")
+    allowed = {"name", "run", "timeout", "retries"}
+    if platform_keys or release_keys:
+        allowed |= {"runs-on", "shell"}
+    if release_keys:
+        allowed |= {"artifacts", "secrets"}
     steps: list[Step] = []
     seen: set[str] = set()
     for i, item in enumerate(value, 1):
         where = f"{key} #{i}"
         if not isinstance(item, dict):
             raise ConfigError(f"[{where}] tiene que ser una tabla")
-        _check_keys(item, {"name", "run", "timeout", "retries"}, where)
+        _check_keys(item, allowed, where)
         name = _str(item, "name", where)
         if name in seen:
             raise ConfigError(f"[{where}] nombre repetido: «{name}»")
@@ -181,8 +210,21 @@ def _steps(doc: dict, key: str) -> tuple[Step, ...]:
         retries = item.get("retries", 0)
         if not isinstance(retries, int) or isinstance(retries, bool) or not 0 <= retries <= 5:
             raise ConfigError(f"[{where}] «retries» tiene que ser un entero entre 0 y 5")
+        runs_on = _str(item, "runs-on", where, required=False, default="") or ""
+        if runs_on and not RUNNER_RE.match(runs_on):
+            raise ConfigError(f"[{where}] «runs-on»: ubuntu-… o windows-… (p. ej. windows-latest). macOS no: en "
+                              "repos privados cada minuto cuenta como 10")
+        shell = _str(item, "shell", where, required=False, default="") or ""
+        if shell not in SHELLS:
+            raise ConfigError(f"[{where}] «shell»: bash, pwsh o cmd")
+        secrets = _str_list(item, "secrets", where)
+        bad = [s for s in secrets if not re.fullmatch(r"[A-Z][A-Z0-9_]*", s)]
+        if bad:
+            raise ConfigError(f"[{where}] «secrets»: nombres de secretos en MAYÚSCULAS (no {', '.join(bad)})")
         steps.append(Step(name=name, run=_str(item, "run", where),
-                          timeout=_int(item, "timeout", where, DEFAULT_TIMEOUT), retries=retries))
+                          timeout=_int(item, "timeout", where, DEFAULT_TIMEOUT), retries=retries,
+                          runs_on=runs_on, artifacts=_str_list(item, "artifacts", where), secrets=secrets,
+                          shell=shell))
     return tuple(steps)
 
 
@@ -237,7 +279,7 @@ def parse(doc: dict[str, Any]) -> Config:
     release = None
     if "release" in doc:
         r = _table(doc, "release")
-        _check_keys(r, {"version", "build", "artifacts", "after", "title", "tag", "notes_footer",
+        _check_keys(r, {"version", "build", "verify", "artifacts", "after", "title", "tag", "notes_footer",
                         "commit_message", "apk_cert_sha256", "mode"}, "release")
         mode = _str(r, "mode", "release", required=False, default="auto") or "auto"
         if mode not in ("auto", "manual"):
@@ -247,9 +289,10 @@ def parse(doc: dict[str, Any]) -> Config:
             raise ConfigError("[release] apk_cert_sha256: 64 caracteres hexadecimales (SHA-256 del certificado)")
         release = Release(
             versions=_versions(r),
-            build=_steps(r, "build"),
+            build=_steps(r, "build", release_keys=True),
+            verify=_steps(r, "verify", platform_keys=True),
             artifacts=_str_list(r, "artifacts", "release"),
-            after=_steps(r, "after"),
+            after=_steps(r, "after", release_keys=True),
             title=_str(r, "title", "release", default=Release.title),
             tag=_str(r, "tag", "release", default=Release.tag),
             notes_footer=_str(r, "notes_footer", "release", required=False, default="") or "",
@@ -268,7 +311,7 @@ def parse(doc: dict[str, Any]) -> Config:
         code_repo=_str(repo, "code", "repo", required=provider != "none", default="") or "",
         releases_repo=_str(repo, "releases", "repo", required=False),
         default_branch=_str(repo, "default_branch", "repo", default="main"),
-        setup=_steps(doc, "setup"),
+        setup=_steps(doc, "setup", platform_keys=True),
         checks=_steps(doc, "checks"),
         data=data,
         agent=agent,

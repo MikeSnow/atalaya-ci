@@ -7,6 +7,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+# Los repos de prueba no deben pasar por los hooks globales del ordenador (normas): commits «init», correos falsos…
+os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.hooksPath", GIT_CONFIG_VALUE_0=tempfile.mkdtemp())
+
 from atalaya import config, issues, notify, providers, release, releases, runner  # noqa: E402
 
 PY = f'"{sys.executable}"'
@@ -359,7 +362,8 @@ run = '{build}'
         self.assertIn("'0.11.2'", Path(work, "version.dart").read_text())
         self.assertEqual(release.read_version(c.release, work), ("0.11.2", 21))
         repo, tag, title, notes, files = pub.published[0]
-        self.assertEqual((repo, tag, title, files), ("yo/app-releases", "v0.11.2", "Demo 0.11.2", ["app-0.11.2.apk"]))
+        self.assertEqual((repo, tag, title, files),
+                         ("yo/app-releases", "v0.11.2", "Demo 0.11.2", ["app-0.11.2.apk", "SHA256SUMS.txt"]))
         self.assertEqual(notes, "### Cambios\n- Arregla algo\n\nPie 0.11.2")
         remote_tags = subprocess.run(["git", "tag"], cwd=self.remote, capture_output=True, text=True).stdout
         self.assertIn("v0.11.2", remote_tags)
@@ -372,6 +376,72 @@ run = '{build}'
         self.assertTrue(rep2.resumed)
         self.assertEqual(rep2.version, "0.11.2")
         self.assertEqual(pub2.published[0][1], "v0.11.2")
+
+    def test_three_phases_with_two_platforms(self):
+        work, _ = self._repo()
+        mk = lambda ext: (f'{PY} -c "import os; os.makedirs(\\"dist\\", exist_ok=True); '
+                          f'open(\\"dist/app-\\"+os.environ[\\"ATALAYA_VERSION\\"]+\\".{ext}\\",\\"w\\").write(\\"x\\")"')
+        c = cfg_from(RELEASE + f"""
+[[release.build]]
+name = "apk"
+run = '{mk("apk")}'
+[[release.build]]
+name = "exe"
+runs-on = "windows-latest"
+run = '{mk("exe")}'
+artifacts = ["dist/*.exe"]
+""")
+        t = release.plan_target(c, work, "minor")
+        self.assertEqual((t.version, t.code, t.resumed), ("0.12.0", 21, False))
+        got = {}
+        for platform in c.release.platforms:  # cada sistema en su máquina: aquí, uno tras otro
+            subprocess.run(["git", "checkout", "-q", "--", "."], cwd=work)
+            rep = release.ReleaseReport(app_id="demo")
+            release.write_version(c.release, work, t.version, t.code)
+            files = release.build_platform(c, work, t, platform, rep)
+            self.assertEqual(rep.failures, [], [r.output_tail for r in rep.failures])
+            got[platform] = [f.name for f in files]
+        self.assertEqual(got, {"ubuntu-latest": ["app-0.12.0.apk"], "windows-latest": ["app-0.12.0.exe"]})
+        subprocess.run(["git", "checkout", "-q", "--", "."], cwd=work)
+        touched = release.write_version(c.release, work, t.version, t.code)
+        pub, rep = releases.DryRun(), release.ReleaseReport(app_id="demo")
+        files = [Path(work, "dist", n) for names in got.values() for n in names]
+        release.publish_target(c, work, t, "feat: algo", files, pub, rep, touched)
+        self.assertEqual(rep.failures, [], [r.output_tail for r in rep.failures])
+        self.assertEqual(pub.published[0][4], ["app-0.12.0.apk", "app-0.12.0.exe", "SHA256SUMS.txt"])
+        self.assertIn("v0.12.0", subprocess.run(["git", "tag"], cwd=self.remote, capture_output=True, text=True).stdout)
+
+    def test_platforms_secrets_and_checksums(self):
+        build = "\n[[release.build]]\nname = 'b'\nrun = 'true'\n"
+        text = RELEASE + build + """
+[[release.build]]
+name = "windows"
+runs-on = "windows-latest"
+run = "pyinstaller app.spec"
+artifacts = ["dist/*.exe"]
+secrets = ["WIN_CERT_PFX"]
+[[release.verify]]
+name = "firma exe"
+runs-on = "windows-latest"
+run = "signtool verify /pa dist/app.exe"
+"""
+        c = cfg_from(text)
+        self.assertEqual(c.release.platforms, ["ubuntu-latest", "windows-latest"])
+        win = c.release.build[1]
+        self.assertEqual((win.platform, win.artifacts, win.secrets), ("windows-latest", ("dist/*.exe",), ("WIN_CERT_PFX",)))
+        with self.assertRaisesRegex(config.ConfigError, "macOS"):
+            cfg_from(text.replace("windows-latest", "macos-latest", 1))
+        with self.assertRaises(config.ConfigError):  # runs-on no vale en las comprobaciones
+            cfg_from(BASE + '\n[[checks]]\nname = "tests"\nrun = "true"\nruns-on = "windows-latest"\n')
+        # un paso solo recibe sus secretos, y nunca el JSON con todos
+        base = {"ATALAYA_SECRETS": '{"WIN_CERT_PFX": "x", "OTRO": "y"}', "PATH": "p"}
+        env = release.step_env(win, base, release.Target("1.0", "1.1", None, "v1.1", False))
+        self.assertEqual((env.get("WIN_CERT_PFX"), "OTRO" in env, "ATALAYA_SECRETS" in env, env["ATALAYA_VERSION"]),
+                         ("x", False, False, "1.1"))
+        d = Path(tempfile.mkdtemp())
+        (d / "a.exe").write_bytes(b"hola")
+        sums = release.checksums([d / "a.exe"], d).read_text(encoding="utf-8")
+        self.assertEqual(sums, "b221d9dbb083a7f33428d7c2a3c3198ae925614d70210e28716ccaa7cd4ddb79  a.exe\n")
 
     def test_pending_changes_since_last_version(self):
         work, c = self._repo()
@@ -412,11 +482,42 @@ run = '{build}'
             release.apk_cert_sha256 = lambda apk: ("a" * 64, "")
             rep = release.run_release(c, work, "patch", "", releases.DryRun(), echo=False)
             self.assertEqual(rep.failures, [])
+            # la firma en verde queda en el informe, para cerrar la issue de un fallo anterior
+            self.assertIn(("release:firma", True), [(r.key, r.ok) for r in rep.results])
         finally:
             release.apk_cert_sha256 = orig
         with self.assertRaisesRegex(config.ConfigError, "apk_cert_sha256"):
             cfg_from(RELEASE.replace("[release]\n", "[release]\napk_cert_sha256 = 'no-es-un-hash'\n", 1)
                      + "\n[[release.build]]\nname = 'b'\nrun = 'true'\n")
+
+    def test_apksigner_output_formats(self):
+        from unittest import mock
+        digest = "c" * 64
+        outputs = {"clasico": f"Signer #1 certificate DN: CN=x\nSigner #1 certificate SHA-256 digest: {digest}\n",
+                   "por sdk": f"Signer (minSdkVersion=24, maxSdkVersion=2147483647) certificate SHA-256 digest: "
+                              f"{digest}\n"}
+        with mock.patch.object(release, "find_apksigner", return_value="/sdk/build-tools/36.1.0/apksigner"):
+            for name, text in outputs.items():
+                with self.subTest(name), mock.patch.object(release.subprocess, "run",
+                                                           return_value=mock.Mock(returncode=0, stdout=text, stderr="")):
+                    self.assertEqual(release.apk_cert_sha256(Path("a.apk")), (digest, ""))
+            with mock.patch.object(release.subprocess, "run",
+                                   return_value=mock.Mock(returncode=0, stdout="Verifies\n", stderr="")):
+                got, err = release.apk_cert_sha256(Path("a.apk"))
+                self.assertEqual(got, "")
+                self.assertIn("36.1.0/apksigner", err)
+                self.assertIn("Verifies", err)
+
+    def test_apksigner_picks_newest_build_tools(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as sdk:
+            for v in ("9.0.0", "35.0.0", "36.1.0", "36.0.0-rc1"):
+                Path(sdk, "build-tools", v, "lib").mkdir(parents=True)
+                Path(sdk, "build-tools", v, "apksigner").write_text("")
+                Path(sdk, "build-tools", v, "lib", "apksigner.jar").write_text("")
+            with mock.patch.dict(os.environ, {"ANDROID_HOME": sdk}), \
+                    mock.patch("shutil.which", return_value=None):
+                self.assertEqual(Path(release.find_apksigner()).parent.name, "36.1.0")
 
     def test_skips_versions_already_tagged(self):
         work, c = self._repo()

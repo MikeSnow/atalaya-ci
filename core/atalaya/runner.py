@@ -94,15 +94,31 @@ def shell_join(args: list[str]) -> str:
     return shlex.join(args) if os.name == "posix" else subprocess.list2cmdline(args)
 
 
+def _command(step: Step) -> tuple[str | list[str], bool]:
+    """Cómo lanzar el paso. En Windows (runs-on windows-…) se usa el bash de Git por defecto, así los pasos se
+    escriben igual que en Linux; «shell = "pwsh"» o «"cmd"» si hace falta."""
+    shell = step.shell or ("bash" if os.name == "nt" and step.platform.startswith("windows") else "")
+    if shell == "bash":
+        git_bash = r"C:\Program Files\Git\bin\bash.exe"
+        exe = git_bash if os.name == "nt" and os.path.exists(git_bash) else "bash"
+        return [exe, "-c", step.run], False
+    if shell == "pwsh":
+        return ["pwsh", "-NoProfile", "-NonInteractive", "-Command", step.run], False
+    if shell == "cmd":
+        return ["cmd", "/d", "/c", step.run], False
+    return step.run, True
+
+
 def run_command(kind: str, step: Step, cwd: str, env: dict | None = None, echo: bool = True) -> StepResult:
     tail: collections.deque[str] = collections.deque(maxlen=TAIL_LINES)
     label = f"{KIND_LABEL.get(kind, kind)} · {step.name}"
     print(f"::group::{label}" if _in_ci() else f"== {label}: {step.run}", flush=True)
     start = time.monotonic()
     extra = {"start_new_session": True} if os.name == "posix" else {}
+    command, use_shell = _command(step)
     try:
         proc = subprocess.Popen(
-            step.run, shell=True, cwd=cwd, env=env,
+            command, shell=use_shell, cwd=cwd, env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace", **extra,
         )
