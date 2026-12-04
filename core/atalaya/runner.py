@@ -26,6 +26,7 @@ KIND_LABEL = {
     "check": "prueba",
     "publish": "publicación",
     "release": "versión",
+    "audit": "auditoría",
 }
 
 

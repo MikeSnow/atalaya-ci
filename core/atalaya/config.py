@@ -99,6 +99,19 @@ class Release:
 
 
 @dataclass(frozen=True)
+class Audit:
+    """Comprobaciones comunes a todas las apps (core/atalaya/audit.py). Sin [audit], van con estos valores."""
+
+    # gravedad mínima (CVSS) de una vulnerabilidad en las dependencias para que sea un fallo: low, medium, high,
+    # critical; "off" no las mira
+    vulnerabilities: str = "high"
+    ignore: tuple[str, ...] = ()   # ids (GHSA-…, CVE-…, RUSTSEC-…) que se aceptan y no cuentan
+
+
+AUDIT_LEVELS = ("off", "low", "medium", "high", "critical")
+
+
+@dataclass(frozen=True)
 class Pages:
     """La web de la app en GitHub Pages: se publica con cada versión (rama de una sola versión, sin historial)."""
 
@@ -124,6 +137,7 @@ class Config:
     telegram: bool
     release: Release | None = None
     pages: Pages | None = None
+    audit: Audit = Audit()
     raw: dict[str, Any] = field(repr=False, compare=False, default_factory=dict)
 
 
@@ -244,7 +258,7 @@ def _steps(doc: dict, key: str, *, platform_keys: bool = False, release_keys: bo
 # --- API -------------------------------------------------------------------------------------------
 
 def parse(doc: dict[str, Any]) -> Config:
-    _check_keys(doc, {"app", "repo", "setup", "checks", "data", "agent", "notify", "release", "pages"}, "raíz")
+    _check_keys(doc, {"app", "repo", "setup", "checks", "data", "agent", "notify", "release", "pages", "audit"}, "raíz")
 
     app = _table(doc, "app")
     _check_keys(app, {"id", "name", "description"}, "app")
@@ -315,6 +329,14 @@ def parse(doc: dict[str, Any]) -> Config:
         )
         if release.artifacts and not release.build:
             raise ConfigError("[release] tiene «artifacts» pero ningún [[release.build]] que los genere")
+    au = _table(doc, "audit")
+    _check_keys(au, {"vulnerabilities", "ignore"}, "audit")
+    level = au.get("vulnerabilities", Audit.vulnerabilities)
+    level = {True: Audit.vulnerabilities, False: "off"}.get(level, level) if isinstance(level, bool) else level
+    if level not in AUDIT_LEVELS:
+        raise ConfigError("[audit] «vulnerabilities»: " + ", ".join(AUDIT_LEVELS) + " (o true / false)")
+    audit = Audit(vulnerabilities=level, ignore=_str_list(au, "ignore", "audit"))
+
     pages = None
     if "pages" in doc:
         g = _table(doc, "pages")
@@ -351,6 +373,7 @@ def parse(doc: dict[str, Any]) -> Config:
         telegram=_bool(n, "telegram", "notify", True),
         release=release,
         pages=pages,
+        audit=audit,
         raw=doc,
     )
 

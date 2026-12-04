@@ -1,7 +1,8 @@
 """Línea de órdenes:
 
     python -m atalaya validate [--config atalaya.toml]
-    python -m atalaya check    [--config atalaya.toml] [--publish] [--dry-run] [--no-issues] [--report r.json]
+    python -m atalaya check    [--config atalaya.toml] [--publish] [--audit] [--dry-run] [--no-issues]
+                               [--report r.json]
     python -m atalaya release  [--config atalaya.toml] [--bump auto|patch|minor|major] [--dry-run]
                                (notas/título en ATALAYA_RELEASE_NOTES; etiquetas en ATALAYA_PR_LABELS)
     python -m atalaya pages    [--config atalaya.toml] [--dry-run] [--no-build]   (la web de [pages], a mano)
@@ -17,7 +18,8 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import __version__, config, conventional, issues, notify, pages, providers, release, releases, runner, tokens
+from . import (__version__, audit, config, conventional, issues, notify, pages, providers, release, releases, runner,
+               tokens)
 
 
 def _summary(cfg: config.Config, rep: runner.Report, sync: issues.SyncResult | None) -> str:
@@ -46,7 +48,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
     cfg = config.load(args.config)
     print(f"{args.config}: válido · app «{cfg.app_id}» ({cfg.name}) en {cfg.provider}:{cfg.code_repo or '-'}")
     print(f"  preparación: {len(cfg.setup)} · pruebas: {len(cfg.checks)} · datos: {'sí' if cfg.data else 'no'}"
-          f" · agente: {'sí' if cfg.agent.enabled else 'no'}")
+          f" · agente: {'sí' if cfg.agent.enabled else 'no'} · vulnerabilidades: {cfg.audit.vulnerabilities}")
     if cfg.pages:
         print(f"  web: {cfg.pages.dir}/ → {pages.site_url(pages.target_repo(cfg))} (rama {cfg.pages.branch})")
     return 0
@@ -56,6 +58,11 @@ def cmd_check(args: argparse.Namespace) -> int:
     cfg = config.load(args.config)
     cwd = str(Path(args.config).resolve().parent)
     rep = runner.run_all(cfg, cwd, publish=args.publish)
+    # comprobaciones comunes (vulnerabilidades): después de lo propio de la app, y solo si se ha podido preparar
+    if args.audit and not any(r.kind == "setup" and not r.ok for r in rep.results):
+        result = audit.run(cfg, cwd)
+        if result is not None:
+            rep.results.append(result)
 
     sync = None
     if not args.no_issues:
@@ -300,6 +307,8 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--publish", action="store_true", help="si los datos cambian y todo pasa, haz commit y publícalos")
     c.add_argument("--dry-run", action="store_true", help="no toques issues ni notifiques: solo dilo")
     c.add_argument("--no-issues", action="store_true", help="no sincronices issues")
+    c.add_argument("--audit", action="store_true",
+                   help="añade las comprobaciones comunes ([audit]: vulnerabilidades en las dependencias)")
     c.add_argument("--report", help="guarda el informe en JSON")
     c.set_defaults(func=cmd_check)
 

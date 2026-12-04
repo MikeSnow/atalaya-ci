@@ -51,7 +51,7 @@ class SyncResult:
     closed: list[int] = field(default_factory=list)
 
 
-PRUNABLE = ("setup", "data", "check", "publish")  # las de «release:» las abre y cierra el release
+PRUNABLE = ("setup", "data", "check", "publish", "audit")  # las de «release:» las abre y cierra el release
 
 
 def known_keys(cfg: Config) -> set[str]:
@@ -60,6 +60,8 @@ def known_keys(cfg: Config) -> set[str]:
     if cfg.data:
         keys |= {"data:actualizar", "data:verificar", "data:detectar cambios", "publish:commit de los datos",
                  "publish:publicar datos"}
+    if cfg.audit.vulnerabilities != "off":  # apagada en el atalaya.toml: su issue se cierra como un paso retirado
+        keys.add("audit:vulnerabilidades")
     return keys
 
 

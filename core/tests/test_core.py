@@ -847,5 +847,68 @@ build = '{WEB_BUILD}'
         self.assertEqual(self._git(site_remote, "rev-parse", "gh-pages"), before)
 
 
+OSV_REPORT = {"results": [{"source": {"path": "/repo/app/package-lock.json", "type": "lockfile"}, "packages": [
+    {"package": {"name": "lodash", "version": "4.17.20", "ecosystem": "npm"},
+     "vulnerabilities": [{"id": "GHSA-35jh-r3h4-6jhm", "summary": "Command Injection in lodash",
+                          "affected": [{"package": {"name": "lodash"},
+                                        "ranges": [{"events": [{"introduced": "0"}, {"fixed": "4.17.21"}]}]}]}],
+     "groups": [{"ids": ["GHSA-35jh-r3h4-6jhm"], "aliases": ["CVE-2021-23337"], "max_severity": "7.2"}]},
+    {"package": {"name": "vite", "version": "5.0.0", "ecosystem": "npm"},
+     "vulnerabilities": [{"id": "GHSA-aaaa", "database_specific": {"severity": "MODERATE"}}, {"id": "GHSA-bbbb"}],
+     "groups": [{"ids": ["GHSA-aaaa"], "max_severity": ""}, {"ids": ["GHSA-bbbb"]}]}]}]}
+
+
+class AuditTests(unittest.TestCase):
+    def test_threshold_decides_what_fails(self):
+        from atalaya import audit
+        found = audit.parse(OSV_REPORT, "/repo")
+        self.assertEqual([(f["package"], f["level"], f["fixed"], f["source"]) for f in found],
+                         [("lodash", "high", "4.17.21", "app/package-lock.json"),
+                          ("vite", "medium", "", "app/package-lock.json"), ("vite", "", "", "app/package-lock.json")])
+        ok, text = audit.summarize(found, "high")
+        self.assertFalse(ok)
+        self.assertIn("1 vulnerabilidad de gravedad alta o mayor", text)
+        self.assertIn("lodash 4.17.20 (npm) · GHSA-35jh-r3h4-6jhm · 7.2 alta · arreglada en 4.17.21", text)
+        self.assertIn("(2 de menor gravedad o sin puntuar, que no cuentan)", text)
+        self.assertTrue(audit.summarize(found, "critical")[0])
+        self.assertEqual(audit.summarize(found, "medium")[1].count("\n- "), 2)
+        # una aceptada (por su id o por un alias) deja de contar
+        self.assertTrue(audit.summarize(found, "high", ("cve-2021-23337",))[0])
+
+    def test_config(self):
+        self.assertEqual(cfg_from(BASE).audit.vulnerabilities, "high")
+        c = cfg_from(BASE + '\n[audit]\nvulnerabilities = "critical"\nignore = ["GHSA-x"]\n')
+        self.assertEqual((c.audit.vulnerabilities, c.audit.ignore), ("critical", ("GHSA-x",)))
+        off = cfg_from(BASE + "\n[audit]\nvulnerabilities = false\n")
+        self.assertEqual(off.audit.vulnerabilities, "off")
+        with self.assertRaises(config.ConfigError):
+            cfg_from(BASE + '\n[audit]\nvulnerabilities = "todas"\n')
+        # apagada, su issue se cierra como la de un paso retirado
+        self.assertIn("audit:vulnerabilidades", issues.known_keys(cfg_from(BASE)))
+        self.assertNotIn("audit:vulnerabilidades", issues.known_keys(off))
+
+    def test_run_never_breaks_the_check_by_itself(self):
+        import json as _json
+        from atalaya import audit
+        calls = []
+
+        def fake(code, out):
+            def run(cmd, **kw):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, code, out, "")
+            return run
+        self.addCleanup(setattr, audit.subprocess, "run", audit.subprocess.run)
+        cfg = cfg_from(BASE)
+        audit.subprocess.run = fake(1, "aviso previo\n" + _json.dumps(OSV_REPORT))
+        bad = audit.run(cfg, ".", tool="osv-scanner")
+        self.assertEqual((bad.key, bad.ok, bad.label), ("audit:vulnerabilidades", False, "auditoría · vulnerabilidades"))
+        self.assertEqual(calls[0][:4], ["osv-scanner", "scan", "source", "--recursive"])
+        audit.subprocess.run = fake(128, "")            # sin dependencias: pasa
+        self.assertTrue(audit.run(cfg, ".", tool="osv-scanner").ok)
+        audit.subprocess.run = fake(127, "error raro")  # el escáner falla: se salta, no es un fallo de la app
+        self.assertIsNone(audit.run(cfg, ".", tool="osv-scanner"))
+        self.assertIsNone(audit.run(cfg_from(BASE + '\n[audit]\nvulnerabilities = "off"\n'), ".", tool="x"))
+
+
 if __name__ == "__main__":
     unittest.main()

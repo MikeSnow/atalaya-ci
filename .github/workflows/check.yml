@@ -67,7 +67,7 @@ jobs:
           args: >-
             check --config ${{ inputs.config }} --report ${{ runner.temp }}/atalaya-report.json
             ${{ github.event_name != 'pull_request' && inputs.publish && '--publish' || '' }}
-            ${{ github.event_name == 'pull_request' && '--no-issues' || '' }}
+            ${{ github.event_name == 'pull_request' && '--no-issues' || '--audit' }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
           ATALAYA_TELEGRAM_TOKEN: ${{ secrets.ATALAYA_TELEGRAM_TOKEN }}
