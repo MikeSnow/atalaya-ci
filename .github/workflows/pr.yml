@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - uses: MikeSnow/atalaya-ci/.github/actions/atalaya@main
+      - uses: MikeSnow/atalaya-ci/.github/actions/atalaya@v1
         with:
           args: pr
         env:

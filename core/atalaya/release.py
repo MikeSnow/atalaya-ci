@@ -5,7 +5,8 @@
   2. compila ([[release.build]], con la clave de firma que da la CI)
   3. commit «Versión X» + etiqueta vX en la rama principal
   4. Release en el repo público con los ficheros de «artifacts»
-  5. [[release.after]] (p. ej. publicar la web)
+  5. la web de [pages] en GitHub Pages
+  6. [[release.after]] (p. ej. publicar datos)
 
 Si algo falla antes del commit, los ficheros vuelven a como estaban. Si falla después (Release o web), repetirlo
 no sube otra versión: el último commit lleva la marca «Atalaya-Release: vX» y se continúa desde ahí.
@@ -19,14 +20,13 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import conventional
 from .config import DEFAULT_RUNNER, Config, Release, Step
 from .releases import PublishError, Publisher
+from .conventional import BUMPS, format_notes  # noqa: F401  (notas y versiones: lo mismo que el dashboard)
 from .runner import Report, StepResult, run_command, shell_join
 
 TRAILER = "Atalaya-Release:"
-BUMPS = ("patch", "minor", "major")
-
-from .conventional import format_notes  # noqa: E402,F401  (las notas: misma función que el dashboard)
 
 
 class VersionError(Exception):
@@ -60,19 +60,10 @@ def read_version(rel: Release, cwd: str) -> tuple[str, int | None]:
 
 
 def bump(version: str, kind: str) -> str:
-    if kind not in BUMPS:
-        raise VersionError(f"subida desconocida: {kind}")
-    parts = [int(p) for p in version.split(".")]
-    n = len(parts)
-    parts += [0] * (3 - n)
-    i = BUMPS.index(kind)
-    i = 2 - i  # patch → 2, minor → 1, major → 0
-    parts[i] += 1
-    parts[i + 1:] = [0] * (len(parts) - i - 1)
-    # «1.15» sigue con dos cifras en las minor (1.16) y pasa a tres en las patch (1.15.1)
-    while len(parts) > max(n, 2) and parts[-1] == 0:
-        parts.pop()
-    return ".".join(map(str, parts))
+    try:
+        return conventional.bump(version, kind)
+    except ValueError as e:
+        raise VersionError(str(e)) from None
 
 
 def write_version(rel: Release, cwd: str, version: str, code: int | None) -> list[str]:
@@ -111,6 +102,7 @@ class ReleaseReport(Report):
     previous: str | None = None
     url: str | None = None
     resumed: bool = False
+    web: str | None = None   # URL de la web si se ha publicado una nueva ([pages])
 
     @property
     def status(self) -> str:
@@ -140,11 +132,7 @@ def pending_titles(rel: Release, cwd: str) -> list[str] | None:
     return titles
 
 
-def combined_bump(titles: list[str]) -> str:
-    """La versión que toca a un grupo de cambios: la mayor de las de cada título."""
-    from .conventional import bump_for
-    order = ["none", "patch", "minor", "major"]
-    return max((bump_for(t) for t in titles), key=order.index, default="none")
+combined_bump = conventional.combined_bump
 
 
 def find_apksigner() -> str | None:
@@ -288,6 +276,31 @@ def build_platform(cfg: Config, cwd: str, target: Target, platform: str | None, 
     return files
 
 
+BUILD_SITE, PUBLISH_SITE = "compilar la web", "publicar la web"
+
+
+def build_site(cfg: Config, cwd: str, target: Target, rep: ReleaseReport, out: Path, *, base: dict | None = None,
+               echo: bool = True) -> bool:
+    """[pages]: compila la web (si tiene «build») y la deja empaquetada en «out» para la fase de publicación.
+    False si algo falla (queda en rep). Sin [pages] no hace nada."""
+    from . import pages
+    if cfg.pages is None:
+        return True
+    base = dict(base if base is not None else os.environ)
+    if cfg.pages.build:
+        if not _runner(rep, cwd, base, target, echo)(Step(BUILD_SITE, cfg.pages.build, cfg.pages.timeout)):
+            return False
+    try:
+        folder = pages.site_dir(cfg, cwd)
+    except pages.PagesError as e:
+        _fail(rep, BUILD_SITE, str(e))
+        return False
+    pages.pack(folder, out)
+    if not cfg.pages.build:  # en verde también sin comando: así se cierra la issue de una web que antes faltaba
+        rep.results.append(StepResult("release", BUILD_SITE, cfg.pages.dir, True, 0, 0.0))
+    return True
+
+
 def checksums(files: list[Path], out_dir: Path) -> Path:
     """SHA256SUMS.txt (formato de sha256sum) con la huella de cada fichero de la Release."""
     import hashlib
@@ -305,8 +318,14 @@ def checksums(files: list[Path], out_dir: Path) -> Path:
 
 def publish_target(cfg: Config, cwd: str, target: Target, notes: str, files: list[Path], publisher: Publisher,
                    rep: ReleaseReport, touched: list[str], *, base: dict | None = None,
-                   echo: bool = True) -> ReleaseReport:
-    """Commit de la versión, etiqueta, Release (con SHA256SUMS.txt) y [[release.after]]."""
+                   echo: bool = True, prepared: bool = False, site: Path | None = None) -> ReleaseReport:
+    """Commit de la versión, etiqueta, Release (con SHA256SUMS.txt), la web de [pages] y [[release.after]].
+
+    site: la web empaquetada por build_site (solo con [pages]).
+
+    prepared: el [[setup]] ya se ha ejecutado en esta carpeta (todo en un proceso). En la CI la publicación corre
+    en una máquina limpia: antes de [[release.after]] se prepara como en las comprobaciones (p. ej. el .venv o
+    node_modules que usan esos pasos)."""
     import tempfile
     rel = cfg.release
     assert rel is not None
@@ -353,6 +372,23 @@ def publish_target(cfg: Config, cwd: str, target: Target, notes: str, files: lis
     else:
         rep.url = target.tag
 
+    if cfg.pages is not None:
+        from . import pages
+        try:
+            if site is None or not site.exists():
+                raise pages.PagesError("falta la web compilada (la deja la compilación de Linux)")
+            res = pages.publish(cfg, site, target.version, env=base)
+        except pages.PagesError as e:
+            _fail(rep, PUBLISH_SITE, str(e))
+        else:
+            print(res.text)
+            rep.web = res.url if res.published else None
+            rep.results.append(StepResult("release", PUBLISH_SITE, pages.target_repo(cfg), True, 0, 0.0))
+
+    if rel.after and not prepared:
+        for step in (s for s in cfg.setup if s.platform == DEFAULT_RUNNER):
+            if not do(step):
+                return rep
     for step in rel.after:
         do(step)
     return rep
@@ -381,8 +417,18 @@ def run_release(cfg: Config, cwd: str, kind: str, notes: str, publisher: Publish
     if files is None:
         restore()
         return rep
+    site = None
+    if cfg.pages is not None:
+        import tempfile
+        from . import pages
+        site = Path(tempfile.mkdtemp(prefix="atalaya-web-")) / pages.BUNDLE
+        if not build_site(cfg, cwd, target, rep, site, base=env, echo=echo):
+            restore()
+            return rep
     if not push:
         restore()
-        print(f"(prueba) No se sube nada. Se publicaría {target.tag} con: {', '.join(f.name for f in files) or '-'}")
+        print(f"(prueba) No se sube nada. Se publicaría {target.tag} con: {', '.join(f.name for f in files) or '-'}"
+              + (f" y la web de {cfg.pages.dir}/" if cfg.pages else ""))
         return rep
-    return publish_target(cfg, cwd, target, notes, files, publisher, rep, touched, base=env, echo=echo)
+    return publish_target(cfg, cwd, target, notes, files, publisher, rep, touched, base=env, echo=echo,
+                          prepared=True, site=site)

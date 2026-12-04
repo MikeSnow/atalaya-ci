@@ -50,6 +50,31 @@ def bump_for(title: str, labels: list[str] | tuple[str, ...] = (), body: str = "
     return TYPES.get(m["type"], "patch")
 
 
+BUMPS = ("patch", "minor", "major")
+BUMP_ORDER = ("none", "patch", "minor", "major")
+
+
+def bump(version: str, kind: str) -> str:
+    """La versión siguiente. «1.15» sigue con dos cifras en las minor (1.16) y pasa a tres en las patch (1.15.1).
+    ValueError si la versión o el tipo no valen."""
+    if kind not in BUMPS:
+        raise ValueError(f"subida desconocida: {kind}")
+    parts = [int(p) for p in version.split(".")]
+    n = len(parts)
+    parts += [0] * (3 - n)
+    i = 2 - BUMPS.index(kind)  # patch → 2, minor → 1, major → 0
+    parts[i] += 1
+    parts[i + 1:] = [0] * (len(parts) - i - 1)
+    while len(parts) > max(n, 2) and parts[-1] == 0:
+        parts.pop()
+    return ".".join(map(str, parts))
+
+
+def combined_bump(titles: list[str]) -> str:
+    """La versión que toca a un grupo de cambios: la mayor de las de cada título."""
+    return max((bump_for(t) for t in titles), key=BUMP_ORDER.index, default="none")
+
+
 LABEL = {"major": "major (cambio incompatible)", "minor": "minor (novedad)", "patch": "patch (arreglo)",
          "none": "ninguna (mantenimiento)"}
 

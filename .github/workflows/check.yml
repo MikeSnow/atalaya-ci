@@ -62,7 +62,7 @@ jobs:
           git config user.name "atalaya[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - uses: MikeSnow/atalaya-ci/.github/actions/atalaya@main
+      - uses: MikeSnow/atalaya-ci/.github/actions/atalaya@v1
         with:
           args: >-
             check --config ${{ inputs.config }} --report ${{ runner.temp }}/atalaya-report.json

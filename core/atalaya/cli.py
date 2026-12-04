@@ -4,6 +4,7 @@
     python -m atalaya check    [--config atalaya.toml] [--publish] [--dry-run] [--no-issues] [--report r.json]
     python -m atalaya release  [--config atalaya.toml] [--bump auto|patch|minor|major] [--dry-run]
                                (notas/título en ATALAYA_RELEASE_NOTES; etiquetas en ATALAYA_PR_LABELS)
+    python -m atalaya pages    [--config atalaya.toml] [--dry-run] [--no-build]   (la web de [pages], a mano)
     python -m atalaya pr       [--title "fix: …"] [--labels a,b]   (o ATALAYA_PR_TITLE / ATALAYA_PR_LABELS)
     python -m atalaya notify   "texto"
 """
@@ -16,12 +17,12 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import __version__, config, conventional, issues, notify, providers, release, releases, runner, tokens
+from . import __version__, config, conventional, issues, notify, pages, providers, release, releases, runner, tokens
 
 
 def _summary(cfg: config.Config, rep: runner.Report, sync: issues.SyncResult | None) -> str:
     icon = {"ok": "✅", "datos-publicados": "🔄", "datos-cambiados": "📝", "fallo": "❌",
-            "version-publicada": "🚀"}[rep.status]
+            "version-publicada": "🚀"}.get(rep.status, "·")
     lines = [f"## {icon} Atalaya · {cfg.name}: {rep.status}", "", "| Paso | Resultado | Tiempo |", "|---|---|---|"]
     for r in rep.results:
         res = "OK" if r.ok else ("tiempo agotado" if r.timed_out else f"fallo ({r.exit_code})")
@@ -34,11 +35,20 @@ def _summary(cfg: config.Config, rep: runner.Report, sync: issues.SyncResult | N
     return "\n".join(lines) + "\n"
 
 
+def _step_summary(text: str) -> None:
+    """Añade el texto al resumen de la ejecución de GitHub Actions (si lo hay)."""
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+            fh.write(text)
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     cfg = config.load(args.config)
     print(f"{args.config}: válido · app «{cfg.app_id}» ({cfg.name}) en {cfg.provider}:{cfg.code_repo or '-'}")
     print(f"  preparación: {len(cfg.setup)} · pruebas: {len(cfg.checks)} · datos: {'sí' if cfg.data else 'no'}"
           f" · agente: {'sí' if cfg.agent.enabled else 'no'}")
+    if cfg.pages:
+        print(f"  web: {cfg.pages.dir}/ → {pages.site_url(pages.target_repo(cfg))} (rama {cfg.pages.branch})")
     return 0
 
 
@@ -52,7 +62,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         provider = providers.make_provider(cfg.provider, cfg.code_repo, dry_run=args.dry_run)
         notifier = notify.Null() if args.dry_run else notify.from_env(cfg.telegram)
         try:
-            sync = issues.sync(cfg, rep, provider, notifier)
+            sync = issues.sync(cfg, rep, provider, notifier, prune=True)
         except providers.ProviderError as e:
             print(f"[atalaya] No se han podido actualizar las issues: {e}", file=sys.stderr)
             notifier.send(f"⚠️ {cfg.name}: Atalaya no ha podido abrir/cerrar issues ({e})"[:500])
@@ -65,9 +75,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             print(f"::warning::{line}")
             text += f"\n{line}\n"
     print("\n" + text)
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
-            fh.write(text)
+    _step_summary(text)
     if args.report:
         Path(args.report).write_text(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
     return 1 if rep.failures else 0
@@ -113,14 +121,13 @@ def _finish_release(cfg: config.Config, rep: release.ReleaseReport, dry_run: boo
         except providers.ProviderError as e:
             print(f"[atalaya] No se han podido actualizar las issues: {e}", file=sys.stderr)
         if rep.url and not rep.failures:
-            notifier.send(f"🚀 {cfg.name} {rep.version} publicada\n{rep.url}")
+            notifier.send(f"🚀 {cfg.name} {rep.version} publicada\n{rep.url}"
+                          + (f"\nWeb: {rep.web}" if rep.web else ""))
     text = _summary(cfg, rep, sync)
     if rep.version:
         text += f"\nVersión {rep.previous} → {rep.version}" + (" (continuación)" if rep.resumed else "") + "\n"
     print("\n" + text)
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
-            fh.write(text)
+    _step_summary(text)
     return 1 if rep.failures else 0
 
 
@@ -196,6 +203,9 @@ def cmd_release_build(args: argparse.Namespace) -> int:
         return _finish_release(cfg, rep, False)  # issue y aviso desde el sistema que ha fallado
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    # la web de [pages] se compila en Linux y viaja empaquetada hasta la fase de publicación
+    if args.platform == config.DEFAULT_RUNNER and not release.build_site(cfg, cwd, t, rep, out / pages.BUNDLE):
+        return _finish_release(cfg, rep, False)
     for f in files:
         shutil.copy2(f, out / f.name)
     print(f"{args.platform}: {', '.join(f.name for f in files) or '(nada que publicar)'}")
@@ -217,9 +227,34 @@ def cmd_release_publish(args: argparse.Namespace) -> int:
         return 2
     touched = [] if t.resumed else release.write_version(cfg.release, cwd, t.version, t.code)
     folder = Path(args.files)
-    files = sorted((p for p in folder.rglob("*") if p.is_file()), key=lambda p: p.name) if folder.exists() else []
-    release.publish_target(cfg, cwd, t, notes, files, publisher, rep, touched)
+    files = sorted((p for p in folder.rglob("*") if p.is_file() and p.name != pages.BUNDLE),
+                   key=lambda p: p.name) if folder.exists() else []
+    site = next(iter(folder.rglob(pages.BUNDLE)), None) if folder.exists() else None
+    release.publish_target(cfg, cwd, t, notes, files, publisher, rep, touched, site=site)
     return _finish_release(cfg, rep, False)
+
+
+def cmd_pages(args: argparse.Namespace) -> int:
+    """Publica la web de [pages] ahora (a mano, o desde [data] publish: escribe «atalaya: publicado» si sube algo)."""
+    cfg = config.load(args.config)
+    cwd = str(Path(args.config).resolve().parent)
+    if cfg.pages is None:
+        print("[atalaya] este atalaya.toml no tiene [pages]", file=sys.stderr)
+        return 2
+    if cfg.pages.build and not args.no_build:
+        step = config.Step(release.BUILD_SITE, cfg.pages.build, cfg.pages.timeout)
+        if not runner.run_command("release", step, cwd).ok:
+            return 1
+    try:
+        version = release.read_version(cfg.release, cwd)[0] if cfg.release else ""
+        res = pages.publish(cfg, pages.site_dir(cfg, cwd), version, dry_run=args.dry_run)
+    except (pages.PagesError, release.VersionError) as e:
+        print(f"[atalaya] web: {e}", file=sys.stderr)
+        return 1
+    print(res.text)
+    if res.published:
+        print(runner.PUBLISHED_MARK)
+    return 0
 
 
 def cmd_pr(args: argparse.Namespace) -> int:
@@ -233,9 +268,7 @@ def cmd_pr(args: argparse.Namespace) -> int:
                  + (" (por etiqueta)" if any(l in ('major', 'minor', 'patch', 'sin-version') for l in labels) else ""))
     text = "\n".join(lines) + "\n"
     print(text)
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
-            fh.write(text)
+    _step_summary(text)
     return 1 if problem else 0
 
 
@@ -297,6 +330,12 @@ def main(argv: list[str] | None = None) -> int:
     phase_args(rq)
     rq.add_argument("--files", required=True, help="carpeta con los ficheros de todos los sistemas")
     rq.set_defaults(func=cmd_release_publish)
+
+    g = sub.add_parser("pages", help="publica la web de [pages] en GitHub Pages (si ha cambiado)")
+    g.add_argument("--config", default="atalaya.toml")
+    g.add_argument("--dry-run", action="store_true", help="compila y dice qué haría, sin subir nada")
+    g.add_argument("--no-build", action="store_true", help="la web ya está compilada: no ejecutes «build»")
+    g.set_defaults(func=cmd_pages)
 
     q = sub.add_parser("pr", help="comprueba el título de una PR y dice qué versión saldrá al fusionarla")
     q.add_argument("--title")

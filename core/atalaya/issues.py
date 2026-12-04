@@ -51,7 +51,21 @@ class SyncResult:
     closed: list[int] = field(default_factory=list)
 
 
-def sync(cfg: Config, report: Report, provider: Provider, notifier: Notifier) -> SyncResult:
+PRUNABLE = ("setup", "data", "check", "publish")  # las de «release:» las abre y cierra el release
+
+
+def known_keys(cfg: Config) -> set[str]:
+    """Claves de todos los pasos que puede dar una comprobación con esta configuración."""
+    keys = {f"setup:{s.name}" for s in cfg.setup} | {f"check:{s.name}" for s in cfg.checks}
+    if cfg.data:
+        keys |= {"data:actualizar", "data:verificar", "data:detectar cambios", "publish:commit de los datos",
+                 "publish:publicar datos"}
+    return keys
+
+
+def sync(cfg: Config, report: Report, provider: Provider, notifier: Notifier, *, prune: bool = False) -> SyncResult:
+    """prune: cierra también las issues de pasos que ya no existen en el atalaya.toml (solo desde una comprobación
+    completa: si la preparación falla, el resto no ha corrido)."""
     out = SyncResult()
     run_url = provider.run_url()
     open_by_key: dict[str, Issue] = {}
@@ -83,6 +97,15 @@ def sync(cfg: Config, report: Report, provider: Provider, notifier: Notifier) ->
             provider.close_issue(existing.number)
             out.closed.append(existing.number)
             notifier.send(f"✅ {cfg.name}: {r.label} resuelto (#{existing.number})")
+
+    if prune and not any(r.kind == "setup" and not r.ok for r in report.results):
+        known = known_keys(cfg)
+        for key, issue in open_by_key.items():
+            if key.split(":", 1)[0] in PRUNABLE and key not in known:
+                provider.comment(issue.number, "Paso retirado del atalaya.toml: se cierra"
+                                 + (f" · {run_url}" if run_url else ""))
+                provider.close_issue(issue.number)
+                out.closed.append(issue.number)
 
     if report.data_published:
         notifier.send(f"🔄 {cfg.name}: datos nuevos actualizados y publicados automáticamente.")

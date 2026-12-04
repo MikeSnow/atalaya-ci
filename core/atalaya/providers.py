@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -31,6 +32,53 @@ class Provider(Protocol):
 
 class ProviderError(Exception):
     pass
+
+
+RETRY_WAITS = (5, 20)  # segundos antes de cada reintento
+
+
+def _retry_after(e: urllib.error.HTTPError) -> float | None:
+    """Segundos que pide esperar el servidor (429, o 403 por límite secundario), o None si no se reintenta."""
+    if e.code >= 500:
+        return 0.0
+    value = e.headers.get("retry-after") if e.headers else None
+    if e.code == 429 or (e.code == 403 and value):
+        try:
+            return float(value or 0)
+        except ValueError:
+            return 0.0
+    return None
+
+
+def http_json(req: urllib.request.Request, who: str, *, timeout: float = 30, waits: tuple[float, ...] = RETRY_WAITS,
+              error: type[Exception] = ProviderError, not_found_none: bool = False) -> object:
+    """Hace la petición y devuelve el JSON. Reintenta ante 429 y 403 con retry-after (el servidor no ha hecho
+    nada) y, si la petición no es un POST, también ante 5xx y errores de red: un POST repetido podría crear
+    dos issues. Cualquier otro fallo sale como «error» (nunca un traceback de urllib)."""
+    safe = req.get_method() != "POST"
+    for attempt in range(len(waits) + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as res:
+                raw = res.read()
+            return json.loads(raw) if raw else None
+        except urllib.error.HTTPError as e:
+            if e.code == 404 and not_found_none:
+                return None
+            extra = _retry_after(e)
+            if e.code >= 500 and not safe:
+                extra = None
+            detail = e.read().decode("utf-8", "replace")[:300]
+            if extra is None or attempt == len(waits):
+                raise error(f"{who}: {e.code} {detail}") from None
+            wait = max(waits[attempt], min(extra, 120))
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            if attempt == len(waits) or not safe:
+                reason = getattr(e, "reason", None) or e
+                raise error(f"{who}: sin conexión ({reason})") from None
+            wait = waits[attempt]
+        print(f"[atalaya] {who}: reintento {attempt + 1} de {len(waits)} en {wait:.0f}s", flush=True)
+        time.sleep(wait)
+    raise AssertionError("inalcanzable")
 
 
 class DryRun:
@@ -69,6 +117,7 @@ class DryRun:
 
 class GitHub:
     name = "github"
+    waits = RETRY_WAITS
 
     def __init__(self, repo: str, token: str, api: str = "https://api.github.com") -> None:
         if not repo or "/" not in repo:
@@ -92,13 +141,7 @@ class GitHub:
                 "Content-Type": "application/json",
             },
         )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as res:
-                raw = res.read()
-        except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", "replace")[:300]
-            raise ProviderError(f"GitHub {method} {path}: {e.code} {detail}") from None
-        return json.loads(raw) if raw else None
+        return http_json(req, f"GitHub {method} {path}", waits=self.waits)
 
     def run_url(self) -> str | None:
         server, repo, run = (os.environ.get(k) for k in ("GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID"))
@@ -142,6 +185,7 @@ class GitLab:
     Token: ATALAYA_GITLAB_TOKEN (token de proyecto con api, rol Reporter o más). CI_JOB_TOKEN no vale: no crea issues."""
 
     name = "gitlab"
+    waits = RETRY_WAITS
 
     def __init__(self, project: str, token: str, api: str) -> None:
         if not project:
@@ -157,13 +201,7 @@ class GitLab:
             f"{self._api}/projects/{self.project}{path}", method=method,
             data=None if body is None else json.dumps(body).encode(),
             headers={"PRIVATE-TOKEN": self._token, "Content-Type": "application/json", "User-Agent": "atalaya"})
-        try:
-            with urllib.request.urlopen(req, timeout=30) as res:
-                raw = res.read()
-        except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", "replace")[:300]
-            raise ProviderError(f"GitLab {method} {path}: {e.code} {detail}") from None
-        return json.loads(raw) if raw else None
+        return http_json(req, f"GitLab {method} {path}", waits=self.waits)
 
     def run_url(self) -> str | None:
         return os.environ.get("CI_JOB_URL") or os.environ.get("CI_PIPELINE_URL")

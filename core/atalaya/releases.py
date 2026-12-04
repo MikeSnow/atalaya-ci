@@ -10,11 +10,12 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
-import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Protocol
+
+from .providers import RETRY_WAITS, http_json
 
 CONTENT_TYPES = {".apk": "application/vnd.android.package-archive", ".aab": "application/octet-stream"}
 
@@ -38,29 +39,39 @@ class DryRun:
 
 
 class GitHubReleases:
+    waits = RETRY_WAITS
+
     def __init__(self, token: str, api: str = "https://api.github.com", uploads: str = "https://uploads.github.com"):
         self._token, self.api, self.uploads = token, api.rstrip("/"), uploads.rstrip("/")
 
     def _req(self, method: str, url: str, body: dict | None = None, data: bytes | None = None,
              ctype: str = "application/json") -> object:
+        """JSON de la respuesta; None si es un 404. Reintenta los fallos pasajeros (providers.http_json)."""
         headers = {"Authorization": f"Bearer {self._token}", "Accept": "application/vnd.github+json",
                    "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "atalaya"}
         if body is not None:
             data = json.dumps(body).encode()
         if data is not None:
             headers["Content-Type"] = ctype
+        who = f"GitHub {method} {url.split('/repos/')[-1].split('?')[0]}"
+        return http_json(urllib.request.Request(url, data=data, method=method, headers=headers), who,
+                         timeout=600, waits=self.waits, error=PublishError, not_found_none=True)
+
+    def _upload(self, base: str, repo: str, rel_id: int, f: Path) -> None:
+        """Sube un fichero. Si la subida se corta, GitHub puede dejar un fichero a medias con ese nombre: se borra
+        y se intenta una vez más."""
+        ctype = CONTENT_TYPES.get(f.suffix.lower()) or mimetypes.guess_type(f.name)[0] or "application/octet-stream"
+        url = f"{self.uploads}/repos/{repo}/releases/{rel_id}/assets?name={urllib.parse.quote(f.name)}"
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, data=data, method=method, headers=headers),
-                                        timeout=600) as r:
-                raw = r.read()
-                return json.loads(raw) if raw else None
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                return None
-            detail = e.read().decode("utf-8", "replace")[:300]
-            raise PublishError(f"GitHub {method} {url.split('/repos/')[-1]}: {e.code} {detail}") from None
-        except urllib.error.URLError as e:
-            raise PublishError(f"GitHub {method}: {e.reason}") from None
+            self._req("POST", url, data=f.read_bytes(), ctype=ctype)
+        except PublishError as e:
+            print(f"  la subida de {f.name} ha fallado ({e}): reintento", flush=True)
+            rel = self._req("GET", f"{base}/{rel_id}") or {}
+            for a in rel.get("assets", []):
+                if a["name"] == f.name:
+                    self._req("DELETE", f"{base}/assets/{a['id']}")
+            self._req("POST", url, data=f.read_bytes(), ctype=ctype)
+        print(f"  subido {f.name} ({f.stat().st_size // 1024} KB)")
 
     def publish(self, repo: str, tag: str, title: str, notes: str, files: list[Path]) -> str:
         if not self._token:
@@ -81,10 +92,7 @@ class GitHubReleases:
         for f in files:
             if f.name in existing:
                 self._req("DELETE", f"{base}/assets/{existing[f.name]}")
-            ctype = CONTENT_TYPES.get(f.suffix.lower()) or mimetypes.guess_type(f.name)[0] or "application/octet-stream"
-            url = f"{self.uploads}/repos/{repo}/releases/{rel['id']}/assets?name={urllib.parse.quote(f.name)}"
-            self._req("POST", url, data=f.read_bytes(), ctype=ctype)
-            print(f"  subido {f.name} ({f.stat().st_size // 1024} KB)")
+            self._upload(base, repo, rel["id"], f)
         if rel.get("draft"):
             rel = self._req("PATCH", f"{base}/{rel['id']}", {"draft": False, "make_latest": "true"})
         assert isinstance(rel, dict)

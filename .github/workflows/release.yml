@@ -121,7 +121,7 @@ jobs:
       - id: sha
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - id: plan
-        uses: MikeSnow/atalaya-ci/.github/actions/atalaya@main
+        uses: MikeSnow/atalaya-ci/.github/actions/atalaya@v1
         with:
           args: release-plan --config ${{ inputs.config }} --bump ${{ needs.decide.outputs.bump }}
         env:
@@ -172,7 +172,7 @@ jobs:
           printf '%s' "$KEYSTORE_B64" | base64 -d > "$dir/keystore.jks"
           echo "ATALAYA_KEYSTORE=$dir/keystore.jks" >> "$GITHUB_ENV"
 
-      - uses: MikeSnow/atalaya-ci/.github/actions/atalaya@main
+      - uses: MikeSnow/atalaya-ci/.github/actions/atalaya@v1
         with:
           args: >-
             release-build --config ${{ inputs.config }} --platform ${{ matrix.platform }}
@@ -243,7 +243,7 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/atalaya-files
 
-      - uses: MikeSnow/atalaya-ci/.github/actions/atalaya@main
+      - uses: MikeSnow/atalaya-ci/.github/actions/atalaya@v1
         with:
           args: >-
             release-publish --config ${{ inputs.config }}

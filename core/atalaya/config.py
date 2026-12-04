@@ -1,6 +1,7 @@
 """Lee y valida el atalaya.toml de una aplicación."""
 from __future__ import annotations
 
+import posixpath
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -98,6 +99,17 @@ class Release:
 
 
 @dataclass(frozen=True)
+class Pages:
+    """La web de la app en GitHub Pages: se publica con cada versión (rama de una sola versión, sin historial)."""
+
+    dir: str                      # carpeta con la web compilada (con su index.html)
+    build: str | None = None      # cómo se compila, si no lo hace ya [[release.build]]
+    repo: str | None = None       # por defecto, el de releases (y si no hay, el de código)
+    branch: str = "gh-pages"
+    timeout: int = DEFAULT_TIMEOUT
+
+
+@dataclass(frozen=True)
 class Config:
     app_id: str
     name: str
@@ -111,6 +123,7 @@ class Config:
     agent: Agent
     telegram: bool
     release: Release | None = None
+    pages: Pages | None = None
     raw: dict[str, Any] = field(repr=False, compare=False, default_factory=dict)
 
 
@@ -302,7 +315,27 @@ def parse(doc: dict[str, Any]) -> Config:
         )
         if release.artifacts and not release.build:
             raise ConfigError("[release] tiene «artifacts» pero ningún [[release.build]] que los genere")
-    _table(doc, "pages")
+    pages = None
+    if "pages" in doc:
+        g = _table(doc, "pages")
+        _check_keys(g, {"dir", "build", "repo", "branch", "timeout"}, "pages")
+        folder = _str(g, "dir", "pages").strip().replace("\\", "/")
+        # una subcarpeta: publicar la raíz del repo sacaría el código a la web
+        if folder.startswith("/") or ":" in folder or ".." in folder.split("/") or not folder.strip("/. "):
+            raise ConfigError("[pages] «dir»: una carpeta dentro del repo, p. ej. \"dist\"")
+        folder = posixpath.normpath(folder)
+        branch = _str(g, "branch", "pages", default=Pages.branch)
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch):
+            raise ConfigError("[pages] «branch» no es un nombre de rama válido")
+        pages_repo = _str(g, "repo", "pages", required=False)
+        code = _str(repo, "code", "repo", required=False, default="") or ""
+        target = pages_repo or _str(repo, "releases", "repo", required=False) or code
+        default_branch = _str(repo, "default_branch", "repo", default="main")
+        if target == code and branch == default_branch:
+            # la rama de la web se sustituye entera en cada publicación: nunca puede ser la del código
+            raise ConfigError(f"[pages] «branch» no puede ser la rama principal del código ({default_branch})")
+        pages = Pages(dir=folder, build=_str(g, "build", "pages", required=False), repo=pages_repo, branch=branch,
+                      timeout=_int(g, "timeout", "pages", DEFAULT_TIMEOUT))
 
     return Config(
         app_id=app_id,
@@ -317,6 +350,7 @@ def parse(doc: dict[str, Any]) -> Config:
         agent=agent,
         telegram=_bool(n, "telegram", "notify", True),
         release=release,
+        pages=pages,
         raw=doc,
     )
 
