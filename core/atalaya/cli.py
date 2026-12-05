@@ -97,6 +97,12 @@ def _kind_and_notes(cfg: config.Config, cwd: str, bump: str) -> tuple[str | None
         titles = release.pending_titles(cfg.release, cwd)
         if titles is not None:  # None: primera versión o continuar una a medias (lo decide plan_target)
             if not titles:
+                # ¿la última versión subió el commit y la etiqueta pero se quedó sin Release? Se retoma esa
+                half = release.half_done(cfg, cwd)
+                if half and cfg.releases_repo and \
+                        releases.is_published(cfg.releases_repo, half[0], os.environ) is False:
+                    print(f"La versión {half[0]} se quedó a medias (commit y etiqueta, sin Release): se continúa.")
+                    return ("patch" if kind == "auto" else kind), "\n".join(half[1])
                 print("No hay cambios fusionados desde la última versión: nada que publicar.")
                 return None, ""
             notes = "\n".join(titles)

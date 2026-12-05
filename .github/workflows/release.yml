@@ -125,6 +125,7 @@ jobs:
         with:
           args: release-plan --config ${{ inputs.config }} --bump ${{ needs.decide.outputs.bump }}
         env:
+          GITHUB_TOKEN: ${{ github.token }}   # leer si la última versión llegó a publicarse (para retomarla si no)
           ATALAYA_RELEASE_NOTES: ${{ needs.decide.outputs.notes }}
           ATALAYA_PR_LABELS: ${{ needs.decide.outputs.labels }}
 

@@ -601,6 +601,31 @@ run = "signtool verify /pa dist/app.exe"
         st = subprocess.run(["git", "status", "--porcelain"], cwd=work, capture_output=True, text=True).stdout
         self.assertEqual(st.strip(), "")
 
+    def test_publicar_resumes_a_version_left_without_its_release(self):
+        # la versión sube el commit y la etiqueta, y falla al crear la Release (token caducado, repo de versiones
+        # caído…). «Publicar» otra vez, sin cambios nuevos, tiene que retomar ESA versión, no decir «nada que publicar»
+        from atalaya import cli
+        work, c = self._repo()
+
+        class Caido:
+            def publish(self, *a):
+                raise releases.PublishError("503")
+        rep = release.run_release(c, work, "patch", "", Caido(), echo=False)
+        self.assertEqual([r.name for r in rep.failures], ["publicar la release"])
+        self.assertIn("v0.11.2", subprocess.run(["git", "tag"], cwd=work, capture_output=True, text=True).stdout)
+        self.assertEqual(release.half_done(c, work), ("v0.11.2", []))
+        self.addCleanup(setattr, releases, "is_published", releases.is_published)
+        self.addCleanup(os.environ.pop, "ATALAYA_RELEASE_NOTES", None)
+        os.environ.pop("ATALAYA_RELEASE_NOTES", None)
+        releases.is_published = lambda repo, tag, env: False
+        kind, _ = cli._kind_and_notes(c, work, "auto")
+        self.assertEqual(kind, "patch")
+        target = release.plan_target(c, work, kind)
+        self.assertEqual((target.version, target.resumed), ("0.11.2", True))
+        # ya publicada: no hay nada que hacer
+        releases.is_published = lambda repo, tag, env: True
+        self.assertEqual(cli._kind_and_notes(c, work, "auto"), (None, ""))
+
     def test_dry_run_pushes_nothing(self):
         work, c = self._repo()
         pub = releases.DryRun()

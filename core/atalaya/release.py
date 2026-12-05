@@ -132,6 +132,32 @@ def pending_titles(rel: Release, cwd: str) -> list[str] | None:
     return titles
 
 
+def half_done(cfg: Config, cwd: str) -> tuple[str, list[str]] | None:
+    """Si el último commit es el de una versión (lleva la marca Atalaya-Release de la versión actual), su etiqueta
+    y los títulos de las PR que entraron en ella (las fusionadas desde la versión anterior). None si no lo es.
+    Sirve para retomar una versión que subió el commit y la etiqueta pero no llegó a publicar la Release."""
+    rel = cfg.release
+    if rel is None:
+        return None
+    current, _ = read_version(rel, cwd)
+    tag = rel.tag.format(version=current)
+    if f"{TRAILER} {tag}" not in _git(cwd, "log", "-1", "--format=%B"):
+        return None
+    prev = subprocess.run(["git", "describe", "--tags", "--abbrev=0", "HEAD^"], cwd=cwd, capture_output=True,
+                          text=True, encoding="utf-8", errors="replace")
+    span = f"{prev.stdout.strip()}..HEAD" if prev.returncode == 0 and prev.stdout.strip() else "HEAD"
+    out = subprocess.run(["git", "log", "--merges", "--reverse", "--format=%s%x1f%b%x1e", span], cwd=cwd,
+                         capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+    titles = []
+    for entry in out.split(chr(0x1e)):
+        subject, _, body = entry.strip().partition(chr(0x1f))
+        if MERGE_RE.match(subject):
+            title = next((line.strip() for line in body.splitlines() if line.strip()), "")
+            if title:
+                titles.append(title)
+    return tag, titles
+
+
 combined_bump = conventional.combined_bump
 
 

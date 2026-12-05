@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -205,6 +206,23 @@ class Auto:
 
     def publish(self, repo: str, tag: str, title: str, notes: str, files: list[Path]) -> str:
         return self.pick(repo).publish(repo, tag, title, notes, files)
+
+
+def is_published(repo: str, tag: str, env: dict) -> bool | None:
+    """¿Está publicada (y no en borrador) la Release de esa etiqueta? None si no se puede saber."""
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "atalaya"}
+    token = env.get("GITHUB_TOKEN") or env.get("ATALAYA_PUBLISH_TOKEN") or ""
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    api = env.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+    req = urllib.request.Request(f"{api}/repos/{repo}/releases/tags/{urllib.parse.quote(tag)}", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return not json.load(r).get("draft")
+    except urllib.error.HTTPError as e:
+        return False if e.code == 404 else None
+    except (OSError, ValueError):
+        return None
 
 
 def from_env(dry_run: bool = False) -> Publisher:
