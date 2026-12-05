@@ -101,11 +101,13 @@ class GitHubReleases:
 
 class PushReleases:
     """Publica en otro repo SIN token, con su clave de despliegue (ATALAYA_PUBLISH_KEY: no caduca y solo vale para
-    ese repo). Sube a la rama «atalaya-publicar» los ficheros y release.json; el workflow «Atalaya publicar» de ese
-    repo (lo instala tools/nueva_app.py) crea la Release con su propio token (borrador → ficheros → pública) y
-    borra la rama. Aquí se espera a que termine y se comprueba que la Release ha quedado publicada."""
+    ese repo). Sube a la rama «atalaya-publicar» los ficheros, release.json y el workflow «Atalaya publicar»
+    (GitHub ejecuta el workflow del commit que se sube, no el de la rama principal): ese workflow crea la Release
+    con el token del propio repo (borrador → ficheros → pública) y borra la rama. Aquí se espera a que termine
+    y se comprueba que la Release ha quedado publicada."""
 
     BRANCH = "atalaya-publicar"
+    WORKFLOW = Path(__file__).with_name("atalaya-publicar.yml")
 
     def __init__(self, key: str, token: str = "", api: str = "https://api.github.com", *, timeout: int = 600,
                  poll: float = 10) -> None:
@@ -155,6 +157,9 @@ class PushReleases:
             (stage / "ficheros").mkdir()
             for f in files:
                 shutil.copy2(f, stage / "ficheros" / f.name)
+            workflows = stage / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / self.WORKFLOW.name).write_bytes(self.WORKFLOW.read_bytes().replace(b"\r\n", b"\n"))
             (stage / "release.json").write_text(json.dumps(
                 {"tag": tag, "title": title, "notes": notes, "files": names}, ensure_ascii=False, indent=1),
                 encoding="utf-8")
@@ -173,7 +178,7 @@ class PushReleases:
                         if time.monotonic() > deadline:
                             raise PublishError(
                                 f"{repo} no ha publicado {tag} en {self.timeout // 60} min: mira el workflow «Atalaya "
-                                f"publicar» en https://github.com/{repo}/actions (¿falta? lo instala nueva_app.py)")
+                                f"publicar» en https://github.com/{repo}/actions (¿Actions desactivado en ese repo?)")
                         time.sleep(self.poll)
             except ssh.SSHError as e:
                 raise PublishError(str(e)) from None

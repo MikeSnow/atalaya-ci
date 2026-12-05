@@ -951,7 +951,9 @@ class PublishWithoutTokenTests(unittest.TestCase):
         self.assertEqual(url, "https://github.com/yo/app-releases/releases/tag/v1.2.0")
         self.assertEqual(seen["json"], {"tag": "v1.2.0", "title": "App 1.2.0", "notes": "### Arreglos\n- Algo",
                                         "files": ["app-1.2.0.apk", "SHA256SUMS.txt"]})
-        self.assertEqual(seen["files"], ["ficheros/SHA256SUMS.txt", "ficheros/app-1.2.0.apk", "release.json"])
+        # la rama lleva su propio workflow: GitHub ejecuta el del commit que se sube, no el de main
+        self.assertEqual(seen["files"], [".github/workflows/atalaya-publicar.yml", "ficheros/SHA256SUMS.txt",
+                                         "ficheros/app-1.2.0.apk", "release.json"])
 
     def test_says_where_to_look_when_nobody_publishes(self):
         remote = tempfile.mkdtemp()

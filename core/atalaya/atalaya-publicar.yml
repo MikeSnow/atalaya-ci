@@ -1,0 +1,47 @@
+# Atalaya: crea la Release de una versión con lo que la app sube a la rama «atalaya-publicar» (release.json y
+# ficheros/). La app sube esa rama con la clave de despliegue de este repo: no hace falta ningún token.
+# Este fichero viaja en la propia rama (GitHub ejecuta el workflow del commit que se sube): lo pone Atalaya en
+# cada publicación (core/atalaya/releases.py). No lo edites aquí.
+name: Atalaya publicar
+
+on:
+  push:
+    branches: [atalaya-publicar]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: atalaya-publicar
+  cancel-in-progress: false
+
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RAMA_PRINCIPAL: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          # release.json es un dato: sus textos van a ficheros y variables, nunca se ejecutan
+          tag=$(jq -er .tag release.json)
+          title=$(jq -er .title release.json)
+          jq -r .notes release.json > "$RUNNER_TEMP/notas.md"
+          [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "::error::etiqueta no válida"; exit 1; }
+          shopt -s nullglob
+          files=(ficheros/*)
+          # borrador → ficheros → pública: nadie ve una versión sin sus ficheros
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "$title" --notes-file "$RUNNER_TEMP/notas.md"
+          else
+            gh release create "$tag" --draft --target "$RAMA_PRINCIPAL" --title "$title" --notes-file "$RUNNER_TEMP/notas.md"
+          fi
+          if [ ${#files[@]} -gt 0 ]; then gh release upload "$tag" "${files[@]}" --clobber; fi
+          gh release edit "$tag" --draft=false --latest
+          # la rama solo es el transporte: se borra (así sabe la app que ha terminado)
+          git push origin --delete atalaya-publicar
+          echo "Publicada $tag con ${#files[@]} ficheros" >> "$GITHUB_STEP_SUMMARY"
