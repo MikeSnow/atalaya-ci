@@ -99,9 +99,110 @@ class GitHubReleases:
         return rel["html_url"]
 
 
+class PushReleases:
+    """Publica en otro repo SIN token, con su clave de despliegue (ATALAYA_PUBLISH_KEY: no caduca y solo vale para
+    ese repo). Sube a la rama «atalaya-publicar» los ficheros y release.json; el workflow «Atalaya publicar» de ese
+    repo (lo instala tools/nueva_app.py) crea la Release con su propio token (borrador → ficheros → pública) y
+    borra la rama. Aquí se espera a que termine y se comprueba que la Release ha quedado publicada."""
+
+    BRANCH = "atalaya-publicar"
+
+    def __init__(self, key: str, token: str = "", api: str = "https://api.github.com", *, timeout: int = 600,
+                 poll: float = 10) -> None:
+        self._key, self._token, self.api, self.timeout, self.poll = key, token, api.rstrip("/"), timeout, poll
+
+    def remote(self, repo: str) -> str:
+        from . import ssh
+        return ssh.remote(repo)
+
+    def session(self):
+        from . import ssh
+        return ssh.deploy_key(self._key)
+
+    def _git(self, args: list[str], cwd: str, env: dict) -> str:
+        import subprocess
+        out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", env={**env, "GIT_TERMINAL_PROMPT": "0"})
+        if out.returncode != 0:
+            raise PublishError(f"git {args[0]}: {(out.stderr or out.stdout).strip()[-400:]}")
+        return out.stdout
+
+    def published(self, repo: str, tag: str, names: list[str]) -> str:
+        """URL de la Release si está publicada con todos sus ficheros; si no, PublishError."""
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "atalaya"}
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+        req = urllib.request.Request(f"{self.api}/repos/{repo}/releases/tags/{urllib.parse.quote(tag)}", headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                rel = json.load(r)
+        except (OSError, ValueError) as e:
+            raise PublishError(f"no encuentro la Release {tag} en {repo} tras publicarla ({e})") from None
+        missing = sorted(set(names) - {a["name"] for a in rel.get("assets", [])})
+        if rel.get("draft") or missing:
+            raise PublishError(f"la Release {tag} de {repo} ha quedado a medias"
+                               + (f": faltan {', '.join(missing)}" if missing else " (borrador)"))
+        return rel["html_url"]
+
+    def publish(self, repo: str, tag: str, title: str, notes: str, files: list[Path]) -> str:
+        import shutil
+        import tempfile
+        import time
+        from . import ssh
+        names = [f.name for f in files]
+        stage = Path(tempfile.mkdtemp(prefix="atalaya-publicar-"))
+        try:
+            (stage / "ficheros").mkdir()
+            for f in files:
+                shutil.copy2(f, stage / "ficheros" / f.name)
+            (stage / "release.json").write_text(json.dumps(
+                {"tag": tag, "title": title, "notes": notes, "files": names}, ensure_ascii=False, indent=1),
+                encoding="utf-8")
+            try:
+                with self.session() as env:
+                    remote = self.remote(repo)
+                    self._git(["init", "-q", "-b", self.BRANCH], str(stage), env)
+                    self._git(["add", "-A", "-f"], str(stage), env)
+                    self._git(["-c", "user.name=atalaya[bot]",
+                               "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+                               "commit", "-q", "-m", f"chore(release): {tag}"], str(stage), env)
+                    self._git(["push", "-q", "-f", remote, f"HEAD:refs/heads/{self.BRANCH}"], str(stage), env)
+                    print(f"  {len(names)} ficheros subidos a {repo} ({self.BRANCH}): esperando a que publique {tag}")
+                    deadline = time.monotonic() + self.timeout
+                    while self._git(["ls-remote", "--heads", remote, f"refs/heads/{self.BRANCH}"], str(stage), env).strip():
+                        if time.monotonic() > deadline:
+                            raise PublishError(
+                                f"{repo} no ha publicado {tag} en {self.timeout // 60} min: mira el workflow «Atalaya "
+                                f"publicar» en https://github.com/{repo}/actions (¿falta? lo instala nueva_app.py)")
+                        time.sleep(self.poll)
+            except ssh.SSHError as e:
+                raise PublishError(str(e)) from None
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+        return self.published(repo, tag, names)
+
+
+class Auto:
+    """Elige cómo publicar según dónde: en el propio repo de la app, el token de la CI; en otro, la clave de
+    despliegue si la hay (ATALAYA_PUBLISH_KEY) y, si no, el token de publicación (ATALAYA_PUBLISH_TOKEN)."""
+
+    def __init__(self, env: dict) -> None:
+        self.env = env
+
+    def pick(self, repo: str) -> Publisher:
+        env = self.env
+        api = env.get("GITHUB_API_URL", "https://api.github.com")
+        own = repo.lower() == env.get("GITHUB_REPOSITORY", "").lower()
+        if env.get("ATALAYA_PUBLISH_KEY") and not own:
+            return PushReleases(env["ATALAYA_PUBLISH_KEY"], env.get("GITHUB_TOKEN", ""), api)
+        token = env.get("GITHUB_TOKEN", "") if own else ""
+        return GitHubReleases(token or env.get("ATALAYA_PUBLISH_TOKEN", "") or env.get("GITHUB_TOKEN", ""), api)
+
+    def publish(self, repo: str, tag: str, title: str, notes: str, files: list[Path]) -> str:
+        return self.pick(repo).publish(repo, tag, title, notes, files)
+
+
 def from_env(dry_run: bool = False) -> Publisher:
     if dry_run:
         return DryRun()
-    # Releases en otro repo (público): ATALAYA_PUBLISH_TOKEN. En el propio repo de la app basta el token de la CI.
-    token = os.environ.get("ATALAYA_PUBLISH_TOKEN", "") or os.environ.get("GITHUB_TOKEN", "")
-    return GitHubReleases(token, os.environ.get("GITHUB_API_URL", "https://api.github.com"))
+    return Auto(dict(os.environ))

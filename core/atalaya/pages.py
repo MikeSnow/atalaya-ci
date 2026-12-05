@@ -197,6 +197,15 @@ def publish(cfg: Config, source: Path, version: str, *, env: dict | None = None,
         site = Path(tempfile.mkdtemp(prefix="atalaya-web-"))
         shutil.copytree(source, site, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
     try:
+        key = env.get("ATALAYA_PUBLISH_KEY", "") if repo != cfg.code_repo else ""
+        if key:  # otro repo, con su clave de despliegue: por SSH, sin token
+            from . import ssh
+            try:
+                with ssh.deploy_key(key, env) as ssh_env:
+                    return publish_site(site, repo, pages.branch, version, env=ssh_env, dry_run=dry_run,
+                                        remote=ssh.remote(repo))
+            except ssh.SSHError as e:
+                raise PagesError(str(e)) from None
         return publish_site(site, repo, pages.branch, version, token=token_for(cfg, env), env=env, dry_run=dry_run)
     finally:
         shutil.rmtree(site, ignore_errors=True)

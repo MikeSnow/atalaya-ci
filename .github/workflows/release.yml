@@ -256,4 +256,5 @@ jobs:
           ATALAYA_TELEGRAM_TOKEN: ${{ secrets.ATALAYA_TELEGRAM_TOKEN }}
           ATALAYA_TELEGRAM_CHAT: ${{ secrets.ATALAYA_TELEGRAM_CHAT }}
           ATALAYA_PUBLISH_TOKEN: ${{ secrets.ATALAYA_PUBLISH_TOKEN }}
+          ATALAYA_PUBLISH_KEY: ${{ secrets.ATALAYA_PUBLISH_KEY }}
           ATALAYA_SECRETS: ${{ toJSON(secrets) }}

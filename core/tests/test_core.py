@@ -910,5 +910,75 @@ class AuditTests(unittest.TestCase):
         self.assertIsNone(audit.run(cfg_from(BASE + '\n[audit]\nvulnerabilities = "off"\n'), ".", tool="x"))
 
 
+class PublishWithoutTokenTests(unittest.TestCase):
+    """Publicar en el repo de versiones con su clave de despliegue: se sube una rama y el workflow de ese repo crea
+    la Release. Aquí el repo de versiones es un repo local y su workflow, un hilo que hace lo mismo."""
+
+    def publisher(self, remote: str, **kw) -> "releases.PushReleases":
+        import contextlib
+        pub = releases.PushReleases("clave", **kw)
+        pub.remote = lambda repo: remote
+        pub.session = lambda: contextlib.nullcontext(dict(os.environ))
+        pub.published = lambda repo, tag, names: f"https://github.com/{repo}/releases/tag/{tag}"
+        return pub
+
+    def test_pushes_files_and_waits_for_the_release(self):
+        import json as _json
+        import threading
+        import time as _t
+        remote = tempfile.mkdtemp()
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", remote], check=True)
+        files = Path(tempfile.mkdtemp())
+        (files / "app-1.2.0.apk").write_bytes(b"apk")
+        (files / "SHA256SUMS.txt").write_text("x  app-1.2.0.apk\n")
+        seen = {}
+
+        def workflow():  # lo que hace «Atalaya publicar» en el repo de versiones: lee la rama y la borra
+            git = lambda *a: subprocess.run(["git", *a], cwd=remote, capture_output=True, text=True, encoding="utf-8")
+            for _ in range(200):
+                if git("rev-parse", "-q", "--verify", "refs/heads/atalaya-publicar").returncode == 0:
+                    break
+                _t.sleep(0.05)
+            seen["json"] = _json.loads(git("show", "atalaya-publicar:release.json").stdout)
+            seen["files"] = git("ls-tree", "-r", "--name-only", "atalaya-publicar").stdout.split()
+            git("update-ref", "-d", "refs/heads/atalaya-publicar")
+
+        thread = threading.Thread(target=workflow)
+        thread.start()
+        url = self.publisher(remote, poll=0.1).publish("yo/app-releases", "v1.2.0", "App 1.2.0", "### Arreglos\n- Algo",
+                                                       [files / "app-1.2.0.apk", files / "SHA256SUMS.txt"])
+        thread.join()
+        self.assertEqual(url, "https://github.com/yo/app-releases/releases/tag/v1.2.0")
+        self.assertEqual(seen["json"], {"tag": "v1.2.0", "title": "App 1.2.0", "notes": "### Arreglos\n- Algo",
+                                        "files": ["app-1.2.0.apk", "SHA256SUMS.txt"]})
+        self.assertEqual(seen["files"], ["ficheros/SHA256SUMS.txt", "ficheros/app-1.2.0.apk", "release.json"])
+
+    def test_says_where_to_look_when_nobody_publishes(self):
+        remote = tempfile.mkdtemp()
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", remote], check=True)
+        with self.assertRaisesRegex(releases.PublishError, "Atalaya publicar"):
+            self.publisher(remote, timeout=1, poll=0.2).publish("yo/app-releases", "v1", "t", "n", [])
+
+    def test_each_repo_gets_the_right_credentials(self):
+        env = {"GITHUB_REPOSITORY": "Yo/app", "GITHUB_TOKEN": "ci", "ATALAYA_PUBLISH_TOKEN": "pat",
+               "ATALAYA_PUBLISH_KEY": "clave"}
+        auto = releases.Auto(env)
+        self.assertIsInstance(auto.pick("yo/app-releases"), releases.PushReleases)   # otro repo: la clave
+        own = auto.pick("yo/app")                                                    # el propio: el token de la CI
+        self.assertEqual((type(own), own._token), (releases.GitHubReleases, "ci"))
+        del env["ATALAYA_PUBLISH_KEY"]
+        legacy = releases.Auto(env).pick("yo/app-releases")                          # sin clave: el token de siempre
+        self.assertEqual((type(legacy), legacy._token), (releases.GitHubReleases, "pat"))
+
+    def test_key_file_is_unix_and_temporary(self):
+        from atalaya import ssh
+        # (textos de mentira que no tienen forma de clave: este fichero se copia al repo público atalaya-ci)
+        with ssh.deploy_key("-----BEGIN-----\r\nabc\r\n-----END-----\r\n", {}, hosts="github.com huella\n") as env:
+            path = Path(env["GIT_SSH_COMMAND"].split('"')[1])
+            self.assertEqual(path.read_bytes(), b"-----BEGIN-----\nabc\n-----END-----\n")
+            self.assertIn("StrictHostKeyChecking=yes", env["GIT_SSH_COMMAND"])
+        self.assertFalse(path.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,9 @@ on:
         required: false
       ATALAYA_TELEGRAM_CHAT:
         required: false
+      ATALAYA_PUBLISH_KEY:
+        description: Clave de despliegue del repo público de releases (publica sin token; la pone nueva_app.py)
+        required: false
       ATALAYA_PUBLISH_TOKEN:
         description: Token limitado al repo público de releases (solo si la app publica datos allí)
         required: false
@@ -73,6 +76,7 @@ jobs:
           ATALAYA_TELEGRAM_TOKEN: ${{ secrets.ATALAYA_TELEGRAM_TOKEN }}
           ATALAYA_TELEGRAM_CHAT: ${{ secrets.ATALAYA_TELEGRAM_CHAT }}
           ATALAYA_PUBLISH_TOKEN: ${{ secrets.ATALAYA_PUBLISH_TOKEN }}
+          ATALAYA_PUBLISH_KEY: ${{ secrets.ATALAYA_PUBLISH_KEY }}
 
       - name: Guardar el informe (lo lee el dashboard)
         if: always()
